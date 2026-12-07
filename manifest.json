@@ -38,6 +38,22 @@
       "world": "MAIN"
     }
   ],
+  "commands": {
+    "toggle-recording": {
+      "suggested_key": {
+        "default": "Alt+Shift+R",
+        "mac": "Command+Shift+R"
+      },
+      "description": "Start or stop recording the active tab"
+    },
+    "stop-all-recordings": {
+      "suggested_key": {
+        "default": "Alt+Shift+X",
+        "mac": "Command+Shift+X"
+      },
+      "description": "Stop and save all active tab recordings"
+    }
+  },
   "browser_specific_settings": {
     "gecko": {
       "id": "tab-stream-recorder@example.org",

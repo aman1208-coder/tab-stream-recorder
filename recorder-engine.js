@@ -38,7 +38,10 @@ export const activeOpfsNames = new Set();
 const activeObjectUrls = new Set();
 
 /** @type {Map<number, ActiveRecorderEntry>} */
-const activeRecorders = new Map();
+export const sessions = new Map();
+
+/** @type {Set<number>} */
+const startingTabs = new Set();
 
 /**
  * Create a `MediaRecorder` using the best supported container/codec combination.
@@ -259,9 +262,11 @@ export async function initRecorder({
   sourceContext = "offscreen",
   onStopCallback,
 }) {
-  if (activeRecorders.has(tabId)) {
+  if (sessions.has(tabId) || startingTabs.has(tabId)) {
     return { ok: false, error: "Recording is already active for this tab." };
   }
+
+  startingTabs.add(tabId);
 
   const resolvedTitle = title && title.trim() ? title.trim() : `Tab ${tabId}`;
   const preflightTime = Date.now();
@@ -280,6 +285,7 @@ export async function initRecorder({
         reason,
       })
       .catch(() => {});
+    startingTabs.delete(tabId);
     return { ok: false, code: "LOW_STORAGE_HALT", error: reason };
   }
 
@@ -305,7 +311,7 @@ export async function initRecorder({
     const extension = mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
 
     const startedAt = Date.now();
-    opfsName = `tsr-${tabId}-${startedAt}.${extension}`;
+    opfsName = `rec-${tabId}-${startedAt}.${extension}`;
     activeOpfsNames.add(opfsName);
 
     const opfsRoot = await navigator.storage.getDirectory();
@@ -384,7 +390,7 @@ export async function initRecorder({
     };
 
     recorder.onstop = () => {
-      activeRecorders.delete(tabId);
+      sessions.delete(tabId);
       releaseMediaResources(capturedStream, capturedAudioPassthrough);
       if (typeof onStopCallback === "function") {
         try {
@@ -446,7 +452,7 @@ export async function initRecorder({
 
     recorder.start(CHUNK_TIMESLICE_MS);
 
-    activeRecorders.set(tabId, {
+    sessions.set(tabId, {
       tabId,
       title: resolvedTitle,
       opfsName: capturedOpfsName,
@@ -477,6 +483,8 @@ export async function initRecorder({
     }
     const message = err instanceof Error ? err.message : String(err);
     return { ok: false, error: message };
+  } finally {
+    startingTabs.delete(tabId);
   }
 }
 
@@ -487,7 +495,7 @@ export async function initRecorder({
  * @returns {{ ok: boolean }}
  */
 export function haltRecorder(tabId) {
-  const active = activeRecorders.get(tabId);
+  const active = sessions.get(tabId);
   if (active && active.recorder.state !== "inactive") {
     try {
       active.recorder.stop();
@@ -496,4 +504,23 @@ export function haltRecorder(tabId) {
     }
   }
   return { ok: true };
+}
+
+/**
+ * Halt all active recording sessions in this capture context.
+ *
+ * @returns {{ ok: boolean, stoppedCount: number }}
+ */
+export function haltAllRecorders() {
+  const activeEntries = Array.from(sessions.values());
+  for (const entry of activeEntries) {
+    if (entry.recorder.state !== "inactive") {
+      try {
+        entry.recorder.stop();
+      } catch {
+        // Ignore if already stopping.
+      }
+    }
+  }
+  return { ok: true, stoppedCount: activeEntries.length };
 }

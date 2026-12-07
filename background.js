@@ -15,11 +15,21 @@ import { isChromiumTabCaptureSupported } from "./capture-adapter.js";
  *   restricted: boolean,
  *   reason?: string
  * }} DrmPreflightResult
+ * @typedef {{
+ *   ok: boolean,
+ *   startedAt?: number,
+ *   fallback?: boolean,
+ *   recorderTabId?: number,
+ *   drmDetected?: boolean,
+ *   restricted?: boolean,
+ *   error?: string
+ * }} StartCaptureResult
  */
 
 const OFFSCREEN_PATH = "offscreen.html";
 const RECORDER_PAGE_PATH = "recorder-page.html";
 const BADGE_COLOR = "#D93025";
+const FINALIZE_TIMEOUT_MS = 15000;
 
 const RESTRICTED_HOST_PATTERNS = [
   /^https:\/\/chromewebstore\.google\.com(\/|$)/i,
@@ -43,6 +53,9 @@ const pendingDownloads = new Map();
 /** @type {Map<number, number>} */
 const fallbackRecorderTabs = new Map();
 
+/** @type {Map<number, ReturnType<typeof setTimeout>>} */
+const finalizingTabs = new Map();
+
 /** @type {Set<number>} */
 const haltingDrmTabs = new Set();
 
@@ -62,6 +75,35 @@ function isRestrictedUrl(url) {
     return true;
   }
   return RESTRICTED_HOST_PATTERNS.some((pattern) => pattern.test(url));
+}
+
+/**
+ * Track a tab whose MediaRecorder is flushing final OPFS chunks prior to `RECORDING_READY`
+ * so the offscreen document is not closed prematurely during multi-tab stop/start transitions.
+ * @param {number} tabId
+ */
+function markTabFinalizing(tabId) {
+  const existing = finalizingTabs.get(tabId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+  }
+  const timer = setTimeout(() => {
+    finalizingTabs.delete(tabId);
+    void maybeCloseOffscreen();
+  }, FINALIZE_TIMEOUT_MS);
+  finalizingTabs.set(tabId, timer);
+}
+
+/**
+ * Clear finalizing guard once `RECORDING_READY` arrives for `tabId`.
+ * @param {number} tabId
+ */
+function clearTabFinalizing(tabId) {
+  const existing = finalizingTabs.get(tabId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    finalizingTabs.delete(tabId);
+  }
 }
 
 /**
@@ -331,12 +373,12 @@ async function getActiveSessions() {
 }
 
 /**
- * Update the extension toolbar badge with the active recording count.
- * @param {ActiveSessionsMap} sessions
+ * Update the extension toolbar badge with the exact active recording count (`1`, `2`, etc.) in `#D93025`.
+ * @param {ActiveSessionsMap} activeSessions
  * @returns {Promise<void>}
  */
-async function updateBadge(sessions) {
-  const count = Object.keys(sessions).length;
+async function updateBadgeCount(activeSessions) {
+  const count = Object.keys(activeSessions).length;
   if (count === 0) {
     warnedMinimizedWindows.clear();
   }
@@ -395,7 +437,7 @@ async function ensureOffscreen() {
     url: OFFSCREEN_PATH,
     reasons: [chrome.offscreen.Reason.USER_MEDIA],
     justification:
-      "Capture tab audio and video streams via getUserMedia, OPFS streaming, and MediaRecorder.",
+      "Capture concurrent tab audio and video streams via getUserMedia, OPFS streaming, and MediaRecorder.",
   });
 
   try {
@@ -419,7 +461,7 @@ function hasPendingOffscreenDownloads() {
 }
 
 /**
- * Close the offscreen document when no recordings or offscreen downloads remain active.
+ * Close the offscreen document when no recordings, finalizations, or offscreen downloads remain active.
  * @returns {Promise<void>}
  */
 async function maybeCloseOffscreen() {
@@ -427,6 +469,7 @@ async function maybeCloseOffscreen() {
     !chrome.offscreen ||
     creatingOffscreen ||
     pendingStarts > 0 ||
+    finalizingTabs.size > 0 ||
     hasPendingOffscreenDownloads()
   ) {
     return;
@@ -493,20 +536,47 @@ async function resolveTabTitle(tabId, providedTitle) {
 }
 
 /**
- * Start recording the specified tab after passing preflight DRM & URL checks.
- * @param {number} tabId
- * @param {string | undefined} providedTitle
- * @returns {Promise<{
- *   ok: boolean,
- *   startedAt?: number,
- *   fallback?: boolean,
- *   recorderTabId?: number,
- *   drmDetected?: boolean,
- *   restricted?: boolean,
- *   error?: string
- * }>}
+ * Resolve the currently focused tab (unwrapping `recorder-page.html?tabId=...` if focused).
+ * @param {chrome.tabs.Tab} [candidateTab]
+ * @returns {Promise<{ tabId: number, title: string } | null>}
  */
-async function handleStartRecording(tabId, providedTitle) {
+async function resolveTargetActiveTab(candidateTab) {
+  /** @type {chrome.tabs.Tab | undefined} */
+  let activeTab = candidateTab;
+  if (!activeTab || typeof activeTab.id !== "number") {
+    const lastFocused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    activeTab = lastFocused[0];
+  }
+  if (!activeTab || typeof activeTab.id !== "number") {
+    const currentWin = await chrome.tabs.query({ active: true, currentWindow: true });
+    activeTab = currentWin[0];
+  }
+  if (!activeTab || typeof activeTab.id !== "number") {
+    return null;
+  }
+
+  const recorderBase = chrome.runtime.getURL(RECORDER_PAGE_PATH);
+  if (activeTab.url && activeTab.url.startsWith(recorderBase)) {
+    const params = new URL(activeTab.url).searchParams;
+    const mappedId = Number.parseInt(params.get("tabId") || "", 10);
+    const resolvedId = Number.isFinite(mappedId) ? mappedId : activeTab.id;
+    const resolvedTitle = params.get("title") || activeTab.title || `Tab ${resolvedId}`;
+    return { tabId: resolvedId, title: resolvedTitle };
+  }
+
+  return {
+    tabId: activeTab.id,
+    title: activeTab.title || activeTab.url || `Tab ${activeTab.id}`,
+  };
+}
+
+/**
+ * Start recording a specific `tabId` after passing preflight DRM & URL checks.
+ * @param {number} tabId
+ * @param {string} [providedTitle]
+ * @returns {Promise<StartCaptureResult>}
+ */
+async function startCaptureForTab(tabId, providedTitle) {
   const existing = await getActiveSessions();
   if (existing[String(tabId)]) {
     return { ok: false, error: "This tab is already being recorded." };
@@ -585,7 +655,7 @@ async function handleStartRecording(tabId, providedTitle) {
     await withActiveSessions(async (sessions) => {
       sessions[String(tabId)] = { startedAt, title };
       await chrome.storage.session.set({ activeSessions: sessions });
-      await updateBadge(sessions);
+      await updateBadgeCount(sessions);
     });
 
     await startMidSessionDrmMonitor(tabId);
@@ -596,6 +666,116 @@ async function handleStartRecording(tabId, providedTitle) {
     return { ok: false, error: message };
   } finally {
     pendingStarts -= 1;
+  }
+}
+
+/**
+ * Start recording the currently active browser tab.
+ * @param {chrome.tabs.Tab} [activeTab]
+ * @returns {Promise<StartCaptureResult>}
+ */
+async function startCaptureForActiveTab(activeTab) {
+  const resolved = await resolveTargetActiveTab(activeTab);
+  if (!resolved) {
+    return {
+      ok: false,
+      restricted: true,
+      error: "No active browser tab found to record.",
+    };
+  }
+  return startCaptureForTab(resolved.tabId, resolved.title);
+}
+
+/**
+ * Stop recording a specific `tabId` across offscreen or fallback capture contexts.
+ * @param {number} tabId
+ * @returns {Promise<{ ok: boolean, error?: string }>}
+ */
+async function stopCaptureForTab(tabId) {
+  try {
+    void stopMidSessionDrmMonitor(tabId);
+
+    const existing = await getActiveSessions();
+    const wasActive = Boolean(existing[String(tabId)]);
+    const isChromium = isChromiumTabCaptureSupported();
+
+    if (wasActive && isChromium) {
+      markTabFinalizing(tabId);
+    }
+
+    const targetContext = isChromium ? "offscreen" : "recorder-page";
+    try {
+      await chrome.runtime.sendMessage({
+        target: targetContext,
+        type: "HALT_RECORDER",
+        tabId,
+      });
+    } catch {
+      clearTabFinalizing(tabId);
+    }
+
+    await withActiveSessions(async (sessions) => {
+      if (sessions[String(tabId)]) {
+        delete sessions[String(tabId)];
+        await chrome.storage.session.set({ activeSessions: sessions });
+      }
+      await updateBadgeCount(sessions);
+    });
+
+    return { ok: true };
+  } catch (err) {
+    clearTabFinalizing(tabId);
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: message };
+  }
+}
+
+/**
+ * Stop and save all currently active tab recordings simultaneously.
+ * @returns {Promise<{ ok: boolean, stoppedCount: number, error?: string }>}
+ */
+async function stopAllCaptures() {
+  try {
+    const currentSessions = await getActiveSessions();
+    const tabIds = Object.keys(currentSessions)
+      .map((key) => Number(key))
+      .filter((id) => Number.isFinite(id));
+
+    if (tabIds.length === 0) {
+      await updateBadgeCount({});
+      return { ok: true, stoppedCount: 0 };
+    }
+
+    await Promise.allSettled(tabIds.map((id) => stopMidSessionDrmMonitor(id)));
+
+    const isChromium = isChromiumTabCaptureSupported();
+    if (isChromium) {
+      for (const id of tabIds) {
+        markTabFinalizing(id);
+      }
+    }
+
+    const targetContext = isChromium ? "offscreen" : "recorder-page";
+    try {
+      await chrome.runtime.sendMessage({
+        target: targetContext,
+        type: "HALT_ALL_RECORDERS",
+      });
+    } catch {
+      for (const id of tabIds) {
+        clearTabFinalizing(id);
+      }
+    }
+
+    await withActiveSessions(async () => {
+      await chrome.storage.session.set({ activeSessions: {} });
+      await updateBadgeCount({});
+    });
+
+    return { ok: true, stoppedCount: tabIds.length };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, stoppedCount: 0, error: message };
   }
 }
 
@@ -617,47 +797,12 @@ async function handleRegisterFallbackSession(payload, senderTabId) {
   await withActiveSessions(async (sessions) => {
     sessions[String(tabId)] = { startedAt, title };
     await chrome.storage.session.set({ activeSessions: sessions });
-    await updateBadge(sessions);
+    await updateBadgeCount(sessions);
   });
 
   await startMidSessionDrmMonitor(tabId);
 
   return { ok: true };
-}
-
-/**
- * Stop recording the specified tab across offscreen or fallback capture contexts.
- * @param {number} tabId
- * @returns {Promise<{ ok: boolean, error?: string }>}
- */
-async function handleStopRecording(tabId) {
-  try {
-    void stopMidSessionDrmMonitor(tabId);
-
-    const targetContext = isChromiumTabCaptureSupported() ? "offscreen" : "recorder-page";
-    try {
-      await chrome.runtime.sendMessage({
-        target: targetContext,
-        type: "HALT_RECORDER",
-        tabId,
-      });
-    } catch {
-      // Recorder context may already be closed if stream ended earlier.
-    }
-
-    await withActiveSessions(async (sessions) => {
-      if (sessions[String(tabId)]) {
-        delete sessions[String(tabId)];
-        await chrome.storage.session.set({ activeSessions: sessions });
-      }
-      await updateBadge(sessions);
-    });
-
-    return { ok: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: message };
-  }
 }
 
 /**
@@ -679,7 +824,7 @@ async function handleMidSessionDrmDetected(tabId) {
 
   haltingDrmTabs.add(tabId);
   try {
-    await handleStopRecording(tabId);
+    await stopCaptureForTab(tabId);
     await showNotification(
       `drm-halt-${tabId}-${Date.now()}`,
       "Recording Stopped — DRM Media Detected",
@@ -705,7 +850,7 @@ async function handleLowStorageHalt(payload) {
         delete sessions[String(tabId)];
         await chrome.storage.session.set({ activeSessions: sessions });
       }
-      await updateBadge(sessions);
+      await updateBadgeCount(sessions);
     });
   }
 
@@ -760,6 +905,7 @@ async function handleRecordingReady(payload) {
   const sourceContext =
     payload.sourceContext === "recorder-page" ? "recorder-page" : "offscreen";
 
+  clearTabFinalizing(tabId);
   fallbackRecorderTabs.delete(tabId);
   void stopMidSessionDrmMonitor(tabId);
 
@@ -768,7 +914,7 @@ async function handleRecordingReady(payload) {
       delete sessions[String(tabId)];
       await chrome.storage.session.set({ activeSessions: sessions });
     }
-    await updateBadge(sessions);
+    await updateBadgeCount(sessions);
   });
 
   const resolvedFilename =
@@ -855,6 +1001,47 @@ async function checkMinimizedRecordingWindows() {
   }
 }
 
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === "toggle-recording") {
+    void (async () => {
+      const target = await resolveTargetActiveTab(tab);
+      if (!target) {
+        await showNotification(
+          `shortcut-no-tab-${Date.now()}`,
+          "Unable to Record Tab",
+          "No active browser tab was found."
+        );
+        return;
+      }
+
+      const sessions = await getActiveSessions();
+      if (sessions[String(target.tabId)]) {
+        await stopCaptureForTab(target.tabId);
+        return;
+      }
+
+      const result = await startCaptureForActiveTab(tab);
+      if (!result.ok) {
+        const notifTitle = result.drmDetected
+          ? "Recording Blocked — DRM Media Detected"
+          : result.restricted
+            ? "Recording Blocked — Restricted Page"
+            : "Unable to Start Recording";
+        await showNotification(
+          `shortcut-blocked-${target.tabId}-${Date.now()}`,
+          notifTitle,
+          result.error || "Recording cannot be started on this tab."
+        );
+      }
+    })();
+    return;
+  }
+
+  if (command === "stop-all-recordings") {
+    void stopAllCaptures();
+  }
+});
+
 chrome.downloads.onChanged.addListener((delta) => {
   const tracked = pendingDownloads.get(delta.id);
   if (!tracked) {
@@ -887,7 +1074,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
     const candidateUrl = changeInfo.url || tab.url;
     if (candidateUrl && isRestrictedUrl(candidateUrl)) {
-      await handleStopRecording(tabId);
+      await stopCaptureForTab(tabId);
       await showNotification(
         `restricted-nav-${tabId}-${Date.now()}`,
         "Recording Stopped — Restricted Page",
@@ -922,7 +1109,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         return;
       }
       if (postLoadCheck.restricted) {
-        await handleStopRecording(tabId);
+        await stopCaptureForTab(tabId);
         return;
       }
       await startMidSessionDrmMonitor(tabId);
@@ -940,7 +1127,7 @@ chrome.tabs.onRemoved.addListener((closedTabId) => {
           delete sessions[String(recordedTabId)];
           await chrome.storage.session.set({ activeSessions: sessions });
         }
-        await updateBadge(sessions);
+        await updateBadgeCount(sessions);
       });
       return;
     }
@@ -948,7 +1135,7 @@ chrome.tabs.onRemoved.addListener((closedTabId) => {
 
   void getActiveSessions().then((sessions) => {
     if (sessions[String(closedTabId)]) {
-      void handleStopRecording(closedTabId);
+      void stopCaptureForTab(closedTabId);
     }
   });
 });
@@ -958,14 +1145,14 @@ chrome.windows.onFocusChanged.addListener(() => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  void getActiveSessions().then((sessions) => updateBadge(sessions));
+  void getActiveSessions().then((sessions) => updateBadgeCount(sessions));
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void getActiveSessions().then((sessions) => updateBadge(sessions));
+  void getActiveSessions().then((sessions) => updateBadgeCount(sessions));
 });
 
-void getActiveSessions().then((sessions) => updateBadge(sessions));
+void getActiveSessions().then((sessions) => updateBadgeCount(sessions));
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (
@@ -998,11 +1185,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "START_RECORDING") {
-    if (typeof message.tabId !== "number") {
-      sendResponse({ ok: false, error: "Invalid tabId for START_RECORDING." });
-      return false;
+    if (typeof message.tabId === "number") {
+      void startCaptureForTab(message.tabId, message.title).then(sendResponse);
+    } else {
+      void startCaptureForActiveTab().then(sendResponse);
     }
-    void handleStartRecording(message.tabId, message.title).then(sendResponse);
     return true;
   }
 
@@ -1020,7 +1207,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Invalid tabId for STOP_RECORDING." });
       return false;
     }
-    void handleStopRecording(message.tabId).then(sendResponse);
+    void stopCaptureForTab(message.tabId).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "STOP_ALL_RECORDINGS") {
+    void stopAllCaptures().then(sendResponse);
     return true;
   }
 

@@ -1,4 +1,5 @@
 import {
+  haltAllRecorders,
   haltRecorder,
   initRecorder,
   removeOpfsArtifact,
@@ -36,6 +37,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return false;
     }
     sendResponse(haltRecorder(message.tabId));
+    return false;
+  }
+
+  if (message.type === "HALT_ALL_RECORDERS") {
+    sendResponse(haltAllRecorders());
     return false;
   }
 

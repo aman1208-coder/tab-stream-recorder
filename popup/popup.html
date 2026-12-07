@@ -9,6 +9,7 @@
         color-scheme: light dark;
         --bg: #ffffff;
         --surface: #f4f6f8;
+        --surface-hover: #eaeef2;
         --text: #1f2328;
         --muted: #59636e;
         --border: #d0d7de;
@@ -25,6 +26,7 @@
         :root {
           --bg: #161b22;
           --surface: #21262d;
+          --surface-hover: #292f36;
           --text: #e6edf3;
           --muted: #8b949e;
           --border: #30363d;
@@ -43,7 +45,7 @@
       body {
         margin: 0;
         padding: 16px;
-        width: 320px;
+        width: 340px;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         background: var(--bg);
         color: var(--text);
@@ -87,9 +89,11 @@
         height: 8px;
         border-radius: 50%;
         background: var(--muted);
+        flex-shrink: 0;
       }
 
-      .status-pill.recording .dot {
+      .status-pill.recording .dot,
+      .session-dot {
         background: var(--accent-red);
         animation: pulse 1.2s infinite ease-in-out;
       }
@@ -185,11 +189,151 @@
         cursor: not-allowed;
       }
 
-      .meta {
-        margin-top: 10px;
-        font-size: 12px;
+      .active-list-section {
+        display: none;
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border);
+      }
+
+      .active-list-section.visible {
+        display: block;
+      }
+
+      .active-list-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 8px;
+      }
+
+      .active-list-title {
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
         color: var(--muted);
-        text-align: center;
+      }
+
+      .stop-all-btn {
+        display: none;
+        padding: 4px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--accent-red);
+        background: transparent;
+        color: var(--accent-red);
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .stop-all-btn.visible {
+        display: inline-block;
+      }
+
+      .stop-all-btn:hover:not(:disabled) {
+        background: var(--accent-red);
+        color: #ffffff;
+      }
+
+      .stop-all-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .active-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 180px;
+        overflow-y: auto;
+      }
+
+      .active-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 6px;
+        border-radius: 8px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+
+      .active-row.current {
+        border-color: var(--accent-red);
+      }
+
+      .session-focus-btn {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 4px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .session-focus-btn:hover {
+        background: var(--surface-hover);
+      }
+
+      .session-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .session-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+
+      .session-title {
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .session-timer {
+        font-size: 12px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+
+      .session-stop-btn {
+        padding: 4px 8px;
+        border: none;
+        border-radius: 6px;
+        background: var(--stop-bg);
+        color: #ffffff;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .session-stop-btn:hover:not(:disabled) {
+        background: var(--stop-hover);
+      }
+
+      .session-stop-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
       }
 
       .error-banner {
@@ -230,7 +374,14 @@
       Start Recording
     </button>
 
-    <div id="active-count" class="meta">No active recordings</div>
+    <section id="activeListSection" class="active-list-section" aria-label="Active Recordings">
+      <div class="active-list-header">
+        <span id="activeListHeading" class="active-list-title">Active Recordings</span>
+        <button id="stopAllBtn" class="stop-all-btn" type="button">Stop All</button>
+      </div>
+      <div id="activeList" class="active-list"></div>
+    </section>
+
     <div id="error-banner" class="error-banner" role="alert"></div>
 
     <script type="module" src="popup.js"></script>
