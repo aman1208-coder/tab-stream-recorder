@@ -5,6 +5,7 @@ import {
   removeOpfsArtifact,
   startRecordingSession,
   sweepOrphanedOpfsFiles,
+  togglePauseSession,
 } from "./recorder-engine.js";
 
 void sweepOrphanedOpfsFiles();
@@ -33,9 +34,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       streamId: message.streamId,
       title: message.title,
       videoBitsPerSecond: bitrate,
+      includeMic: Boolean(message.includeMic),
       sourceContext: "offscreen",
     }).then(sendResponse);
     return true;
+  }
+
+  if (message.type === "TOGGLE_PAUSE_RECORDING") {
+    if (typeof message.tabId !== "number") {
+      sendResponse({ ok: false, error: "Invalid tabId for TOGGLE_PAUSE_RECORDING." });
+      return false;
+    }
+    sendResponse(togglePauseSession(message.tabId));
+    return false;
   }
 
   if (message.type === "HALT_RECORDER") {

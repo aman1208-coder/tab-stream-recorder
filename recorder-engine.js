@@ -12,11 +12,19 @@ import { patchWebmDuration } from "./webm-duration-fix.js";
  *   title: string,
  *   opfsName: string,
  *   startedAt: number,
+ *   pausedAt: number | null,
+ *   totalPausedMs: number,
  *   videoBitsPerSecond: number,
+ *   includeMic: boolean,
  *   stream: MediaStream,
- *   audioPassthrough: AudioPassthrough | null,
+ *   recordingStream: MediaStream,
+ *   micStream: MediaStream | null,
+ *   audioContext: AudioContext | null,
+ *   tabSource: MediaStreamAudioSourceNode | null,
+ *   micSource: MediaStreamAudioSourceNode | null,
+ *   destNode: MediaStreamAudioDestinationNode | null,
  *   recorder: MediaRecorder
- * }} ActiveRecorderEntry
+ * }} SessionContext
  */
 
 export const DEFAULT_VIDEO_BITS_PER_SECOND = 4_000_000;
@@ -39,7 +47,7 @@ export const activeOpfsNames = new Set();
 /** @type {Set<string>} */
 const activeObjectUrls = new Set();
 
-/** @type {Map<number, ActiveRecorderEntry>} */
+/** @type {Map<number, SessionContext>} */
 export const sessions = new Map();
 
 /** @type {Set<number>} */
@@ -92,8 +100,7 @@ export function createResilientRecorder(stream, bitrate = DEFAULT_VIDEO_BITS_PER
 }
 
 /**
- * Route captured tab audio through a Web Audio API `AudioContext` destination
- * so Chromium `tabCapture` keeps local tab playback audible to the user.
+ * Standalone helper to route captured tab audio through a Web Audio API `AudioContext` destination.
  *
  * @param {MediaStream} stream
  * @returns {Promise<AudioPassthrough | null>}
@@ -113,44 +120,74 @@ export async function restoreAudio(stream) {
 }
 
 /**
- * Release all `MediaStream` tracks and Web Audio API nodes cleanly.
+ * Stop all tracks across tab, microphone, and mixed streams and close Web Audio graph resources.
  *
- * @param {MediaStream | null} stream
- * @param {AudioPassthrough | null} audioPassthrough
+ * @param {{
+ *   stream?: MediaStream | null,
+ *   recordingStream?: MediaStream | null,
+ *   micStream?: MediaStream | null,
+ *   audioContext?: AudioContext | null,
+ *   tabSource?: MediaStreamAudioSourceNode | null,
+ *   micSource?: MediaStreamAudioSourceNode | null,
+ *   destNode?: MediaStreamAudioDestinationNode | null
+ * }} resources
  */
-function releaseMediaResources(stream, audioPassthrough) {
-  if (audioPassthrough) {
-    try {
-      audioPassthrough.sourceNode.disconnect();
-    } catch {
-      // Ignore disconnect errors on teardown.
-    }
-    if (audioPassthrough.audioContext.state !== "closed") {
-      void audioPassthrough.audioContext.close().catch(() => {});
+function releaseAudioAndStreamResources(resources) {
+  const { stream, recordingStream, micStream, audioContext, tabSource, micSource, destNode } =
+    resources;
+
+  for (const node of [tabSource, micSource, destNode]) {
+    if (node) {
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore disconnect errors during teardown.
+      }
     }
   }
 
-  if (stream) {
-    for (const track of stream.getTracks()) {
-      try {
-        track.stop();
-      } catch {
-        // Ignore already-stopped track errors.
+  if (audioContext && audioContext.state !== "closed") {
+    void audioContext.close().catch(() => {});
+  }
+
+  for (const mediaStream of [stream, micStream, recordingStream]) {
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore already-stopped track errors.
+        }
       }
     }
   }
 }
 
 /**
+ * Clean up an active or stopping `SessionContext` by `tabId`: stops all tracks on
+ * `session.micStream` and `session.stream` and closes `session.audioContext`.
+ *
+ * @param {number} tabId
+ */
+export function cleanupSession(tabId) {
+  const session = sessions.get(tabId);
+  if (!session) {
+    return;
+  }
+  sessions.delete(tabId);
+  releaseAudioAndStreamResources(session);
+}
+
+/**
  * Evaluate free storage space against `150 MB + Math.ceil((bitrate / 8) * 30)`
- * (and observed byte rate if higher).
+ * (and observed active byte rate if higher).
  *
  * @param {number} bitrate
  * @param {number} bytesWritten
- * @param {number} startedAt
+ * @param {number} activeElapsedMs
  * @returns {Promise<{ low: boolean, freeBytes: number, requiredBytes: number }>}
  */
-async function checkStorageHeadroom(bitrate, bytesWritten, startedAt) {
+async function checkStorageHeadroom(bitrate, bytesWritten, activeElapsedMs) {
   const targetBitrate = normalizeBitrate(bitrate);
   const configuredHeadroom = Math.ceil((targetBitrate / 8) * HEADROOM_SECONDS);
   const baseRequiredBytes = MIN_FREE_DISK_BYTES + configuredHeadroom;
@@ -181,7 +218,7 @@ async function checkStorageHeadroom(bitrate, bytesWritten, startedAt) {
     }
 
     const freeBytes = Math.max(0, quota - usage);
-    const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
+    const elapsedSec = Math.max(1, activeElapsedMs / 1000);
     const observedHeadroom =
       bytesWritten > 0 ? Math.ceil((bytesWritten / elapsedSec) * HEADROOM_SECONDS) : 0;
     const headroomBytes = Math.max(configuredHeadroom, observedHeadroom);
@@ -266,13 +303,14 @@ export async function removeOpfsArtifact(url, opfsName) {
 }
 
 /**
- * Start a disk-backed OPFS recording session for a tab or display stream.
+ * Start a disk-backed OPFS recording session with optional Web Audio API microphone + tab audio mixing.
  *
  * @param {{
  *   tabId: number,
  *   streamId?: string,
  *   title?: string,
  *   videoBitsPerSecond?: number,
+ *   includeMic?: boolean,
  *   sourceContext?: "offscreen" | "recorder-page",
  *   onStopCallback?: (info: { tabId: number, haltedForLowStorage: boolean }) => void
  * }} options
@@ -283,6 +321,7 @@ export async function removeOpfsArtifact(url, opfsName) {
  *   extension?: string,
  *   opfsName?: string,
  *   videoBitsPerSecond?: number,
+ *   micActive?: boolean,
  *   code?: string,
  *   error?: string
  * }>}
@@ -292,6 +331,7 @@ export async function startRecordingSession({
   streamId,
   title,
   videoBitsPerSecond = DEFAULT_VIDEO_BITS_PER_SECOND,
+  includeMic = false,
   sourceContext = "offscreen",
   onStopCallback,
 }) {
@@ -303,8 +343,7 @@ export async function startRecordingSession({
 
   const bitrate = normalizeBitrate(videoBitsPerSecond);
   const resolvedTitle = title && title.trim() ? title.trim() : `Tab ${tabId}`;
-  const preflightTime = Date.now();
-  const preflight = await checkStorageHeadroom(bitrate, 0, preflightTime);
+  const preflight = await checkStorageHeadroom(bitrate, 0, 0);
 
   if (preflight.low) {
     const freeMb = Math.floor(preflight.freeBytes / (1024 * 1024));
@@ -325,23 +364,77 @@ export async function startRecordingSession({
   }
 
   /** @type {MediaStream | null} */
-  let stream = null;
-  /** @type {AudioPassthrough | null} */
-  let audioPassthrough = null;
+  let tabStream = null;
+  /** @type {MediaStream | null} */
+  let micStream = null;
+  /** @type {MediaStream | null} */
+  let recordingStream = null;
+  /** @type {AudioContext | null} */
+  let audioContext = null;
+  /** @type {MediaStreamAudioSourceNode | null} */
+  let tabSource = null;
+  /** @type {MediaStreamAudioSourceNode | null} */
+  let micSource = null;
+  /** @type {MediaStreamAudioDestinationNode | null} */
+  let destNode = null;
   /** @type {string} */
   let opfsName = "";
   /** @type {FileSystemWritableFileStream | null} */
   let writable = null;
 
   try {
-    stream = await acquireMediaStream({ streamId });
+    tabStream = await acquireMediaStream({ streamId });
 
-    // Only route audio to AudioContext.destination for Chromium tabCapture where local tab audio is muted.
-    if (typeof streamId === "string" && streamId.length > 0) {
-      audioPassthrough = await restoreAudio(stream);
+    if (includeMic) {
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+      } catch {
+        // Gracefully fall back to tab-only audio if microphone permission is denied or unavailable.
+        micStream = null;
+      }
     }
 
-    const recorder = createResilientRecorder(stream, bitrate);
+    const shouldRestoreLocalPlayback = typeof streamId === "string" && streamId.length > 0;
+    const hasTabAudio = tabStream.getAudioTracks().length > 0;
+    const hasMicAudio = Boolean(micStream && micStream.getAudioTracks().length > 0);
+
+    if (hasTabAudio || hasMicAudio) {
+      audioContext = new AudioContext();
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
+      destNode = audioContext.createMediaStreamDestination();
+
+      if (hasTabAudio) {
+        tabSource = audioContext.createMediaStreamSource(tabStream);
+        tabSource.connect(destNode);
+        if (shouldRestoreLocalPlayback) {
+          tabSource.connect(audioContext.destination);
+        }
+      }
+
+      if (hasMicAudio && micStream) {
+        micSource = audioContext.createMediaStreamSource(micStream);
+        // Connect micSource ONLY to destNode so microphone audio is recorded without speaker feedback.
+        micSource.connect(destNode);
+      }
+
+      recordingStream = new MediaStream([
+        ...tabStream.getVideoTracks(),
+        ...destNode.stream.getAudioTracks(),
+      ]);
+    } else {
+      recordingStream = tabStream;
+    }
+
+    const recorder = createResilientRecorder(recordingStream, bitrate);
     const mimeType = recorder.mimeType || "video/webm";
     const extension = mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
 
@@ -353,10 +446,28 @@ export async function startRecordingSession({
     const fileHandle = await opfsRoot.getFileHandle(opfsName, { create: true });
     writable = await fileHandle.createWritable();
 
-    const capturedStream = stream;
-    const capturedAudioPassthrough = audioPassthrough;
     const capturedWritable = writable;
     const capturedOpfsName = opfsName;
+
+    /** @type {SessionContext} */
+    const sessionContext = {
+      tabId,
+      title: resolvedTitle,
+      opfsName: capturedOpfsName,
+      startedAt,
+      pausedAt: null,
+      totalPausedMs: 0,
+      videoBitsPerSecond: bitrate,
+      includeMic: hasMicAudio,
+      stream: tabStream,
+      recordingStream,
+      micStream,
+      audioContext,
+      tabSource,
+      micSource,
+      destNode,
+      recorder,
+    };
 
     /** @type {Promise<void>} */
     let writeQueue = Promise.resolve();
@@ -411,12 +522,22 @@ export async function startRecordingSession({
           await capturedWritable.write(chunk);
           bytesWritten += chunk.size;
         } catch {
-          triggerLowStorageHalt(0, MIN_FREE_DISK_BYTES + Math.ceil((bitrate / 8) * HEADROOM_SECONDS));
+          triggerLowStorageHalt(
+            0,
+            MIN_FREE_DISK_BYTES + Math.ceil((bitrate / 8) * HEADROOM_SECONDS)
+          );
           return;
         }
 
         if (chunkIndex % STORAGE_CHECK_CHUNK_INTERVAL === 0 && !haltedForLowStorage) {
-          const check = await checkStorageHeadroom(bitrate, bytesWritten, startedAt);
+          const now = Date.now();
+          const pausedSoFar =
+            sessionContext.totalPausedMs +
+            (sessionContext.pausedAt !== null
+              ? Math.max(0, now - sessionContext.pausedAt)
+              : 0);
+          const activeElapsedMs = Math.max(1000, now - startedAt - pausedSoFar);
+          const check = await checkStorageHeadroom(bitrate, bytesWritten, activeElapsedMs);
           if (check.low) {
             triggerLowStorageHalt(check.freeBytes, check.requiredBytes);
           }
@@ -425,8 +546,20 @@ export async function startRecordingSession({
     };
 
     recorder.onstop = () => {
-      sessions.delete(tabId);
-      releaseMediaResources(capturedStream, capturedAudioPassthrough);
+      const stopTimestamp = Date.now();
+      const totalPausedDuration =
+        sessionContext.totalPausedMs +
+        (sessionContext.pausedAt !== null
+          ? Math.max(0, stopTimestamp - sessionContext.pausedAt)
+          : 0);
+      const activeDurationMs = Math.max(1, stopTimestamp - startedAt - totalPausedDuration);
+
+      if (sessions.has(tabId)) {
+        cleanupSession(tabId);
+      } else {
+        releaseAudioAndStreamResources(sessionContext);
+      }
+
       if (typeof onStopCallback === "function") {
         try {
           onStopCallback({ tabId, haltedForLowStorage });
@@ -447,10 +580,9 @@ export async function startRecordingSession({
             return;
           }
 
-          const durationMs = Math.max(1, Date.now() - startedAt);
           const finalBlob =
             extension === "webm"
-              ? await patchWebmDuration(recordedFile, durationMs)
+              ? await patchWebmDuration(recordedFile, activeDurationMs)
               : recordedFile;
 
           const url = URL.createObjectURL(finalBlob);
@@ -464,7 +596,7 @@ export async function startRecordingSession({
             opfsName: capturedOpfsName,
             mimeType,
             extension,
-            durationMs,
+            durationMs: activeDurationMs,
             sourceContext,
           });
         } catch {
@@ -473,7 +605,7 @@ export async function startRecordingSession({
       })();
     };
 
-    for (const track of capturedStream.getTracks()) {
+    for (const track of tabStream.getTracks()) {
       track.addEventListener("ended", () => {
         if (recorder.state !== "inactive") {
           try {
@@ -486,17 +618,7 @@ export async function startRecordingSession({
     }
 
     recorder.start(CHUNK_TIMESLICE_MS);
-
-    sessions.set(tabId, {
-      tabId,
-      title: resolvedTitle,
-      opfsName: capturedOpfsName,
-      startedAt,
-      videoBitsPerSecond: bitrate,
-      stream: capturedStream,
-      audioPassthrough: capturedAudioPassthrough,
-      recorder,
-    });
+    sessions.set(tabId, sessionContext);
 
     return {
       ok: true,
@@ -505,9 +627,18 @@ export async function startRecordingSession({
       extension,
       opfsName: capturedOpfsName,
       videoBitsPerSecond: bitrate,
+      micActive: hasMicAudio,
     };
   } catch (err) {
-    releaseMediaResources(stream, audioPassthrough);
+    releaseAudioAndStreamResources({
+      stream: tabStream,
+      recordingStream,
+      micStream,
+      audioContext,
+      tabSource,
+      micSource,
+      destNode,
+    });
     if (writable) {
       try {
         await writable.abort();
@@ -526,6 +657,54 @@ export async function startRecordingSession({
 }
 
 export const initRecorder = startRecordingSession;
+
+/**
+ * Toggle pause/resume state for an active `MediaRecorder` session.
+ *
+ * @param {number} tabId
+ * @returns {{
+ *   ok: boolean,
+ *   isPaused?: boolean,
+ *   pausedAt?: number | null,
+ *   totalPausedMs?: number,
+ *   error?: string
+ * }}
+ */
+export function togglePauseSession(tabId) {
+  const session = sessions.get(tabId);
+  if (!session) {
+    return { ok: false, error: "No active recording session found for this tab." };
+  }
+
+  if (session.recorder.state === "recording") {
+    const now = Date.now();
+    session.recorder.pause();
+    session.pausedAt = now;
+    return {
+      ok: true,
+      isPaused: true,
+      pausedAt: session.pausedAt,
+      totalPausedMs: session.totalPausedMs,
+    };
+  }
+
+  if (session.recorder.state === "paused") {
+    const now = Date.now();
+    if (session.pausedAt !== null) {
+      session.totalPausedMs += Math.max(0, now - session.pausedAt);
+    }
+    session.pausedAt = null;
+    session.recorder.resume();
+    return {
+      ok: true,
+      isPaused: false,
+      pausedAt: null,
+      totalPausedMs: session.totalPausedMs,
+    };
+  }
+
+  return { ok: false, error: "Recorder is already inactive." };
+}
 
 /**
  * Halt an active recording session for `tabId`, flushing pending OPFS writes and triggering `RECORDING_READY`.

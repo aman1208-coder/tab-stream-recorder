@@ -1,5 +1,11 @@
 /**
- * @typedef {{ startedAt: number, title: string }} RecordingSession
+ * @typedef {{
+ *   startedAt: number,
+ *   title: string,
+ *   isPaused?: boolean,
+ *   pausedAt?: number | null,
+ *   totalPausedMs?: number
+ * }} RecordingSession
  * @typedef {Record<string, RecordingSession>} ActiveSessionsMap
  */
 
@@ -9,7 +15,7 @@ const ALLOWED_BITRATES = new Set([2_000_000, 4_000_000, 8_000_000]);
 const DEFAULT_SUBFOLDER = "TabRecordings";
 
 const statusPillEl = /** @type {HTMLDivElement} */ (document.getElementById("status-pill"));
-const statusTextEl = /** @type {HTMLSpanElement} */ (document.getElementById("status-text"));
+const statusEl = /** @type {HTMLSpanElement} */ (document.getElementById("status"));
 const warningEl = /** @type {HTMLDivElement} */ (document.getElementById("warning"));
 const tabTitleEl = /** @type {HTMLDivElement} */ (document.getElementById("tab-title"));
 const timerEl = /** @type {HTMLDivElement} */ (document.getElementById("timer"));
@@ -19,6 +25,8 @@ const qualitySelectEl = /** @type {HTMLSelectElement} */ (
 const subfolderInputEl = /** @type {HTMLInputElement} */ (
   document.getElementById("subfolderInput")
 );
+const micCheckboxEl = /** @type {HTMLInputElement} */ (document.getElementById("micCheckbox"));
+const pauseBtnEl = /** @type {HTMLButtonElement} */ (document.getElementById("pauseBtn"));
 const toggleBtnEl = /** @type {HTMLButtonElement} */ (document.getElementById("toggleBtn"));
 const activeListSectionEl = /** @type {HTMLElement} */ (
   document.getElementById("activeListSection")
@@ -42,7 +50,7 @@ let activeSessions = {};
 /** @type {number | null} */
 let sharedTickIntervalId = null;
 
-/** @type {Array<{ el: HTMLSpanElement, startedAt: number }>} */
+/** @type {Array<{ tabId: number, el: HTMLSpanElement }>} */
 let rowTimerTargets = [];
 
 /** @type {boolean} */
@@ -65,15 +73,45 @@ function normalizeBitrate(rawValue) {
 }
 
 /**
- * Format elapsed milliseconds since `startedAt` as `MM:SS`.
- * @param {number} startedAt
+ * Compute active recording duration in milliseconds, excluding accumulated `totalPausedMs`
+ * and any ongoing `Date.now() - pausedAt` pause interval.
+ *
+ * @param {RecordingSession} session
+ * @returns {number}
+ */
+function computeActiveElapsedMs(session) {
+  const now = Date.now();
+  const totalPaused =
+    typeof session.totalPausedMs === "number" && Number.isFinite(session.totalPausedMs)
+      ? session.totalPausedMs
+      : 0;
+  const currentPause =
+    session.isPaused && typeof session.pausedAt === "number"
+      ? Math.max(0, now - session.pausedAt)
+      : 0;
+  return Math.max(0, now - session.startedAt - totalPaused - currentPause);
+}
+
+/**
+ * Format duration milliseconds as `MM:SS`.
+ * @param {number} durationMs
  * @returns {string}
  */
-function formatElapsed(startedAt) {
-  const totalSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+function formatDurationMs(durationMs) {
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+/**
+ * Format a session's row/status timer display (`Paused — MM:SS` when paused, `MM:SS` when recording).
+ * @param {RecordingSession} session
+ * @returns {string}
+ */
+function formatSessionTimerLabel(session) {
+  const mmss = formatDurationMs(computeActiveElapsedMs(session));
+  return session.isPaused ? `Paused — ${mmss}` : mmss;
 }
 
 /**
@@ -101,17 +139,29 @@ function stopSharedTickLoop() {
 }
 
 /**
- * Shared 500ms tick updating both the primary tab readout and every row inside `#activeListSection`.
+ * Shared 500ms tick updating `#status`, `#timer`, and every row inside `#activeListSection`,
+ * freezing paused sessions at `Paused — MM:SS`.
  */
-function updateAllTimers() {
-  if (activeTabId !== null && activeSessions[String(activeTabId)]) {
-    timerEl.textContent = formatElapsed(activeSessions[String(activeTabId)].startedAt);
+function updateTimers() {
+  const currentSession =
+    activeTabId !== null ? activeSessions[String(activeTabId)] : undefined;
+
+  if (currentSession) {
+    const mmss = formatDurationMs(computeActiveElapsedMs(currentSession));
+    timerEl.textContent = mmss;
+    statusEl.textContent = currentSession.isPaused
+      ? `Paused — ${mmss}`
+      : `Recording — ${mmss}`;
   } else {
     timerEl.textContent = "00:00";
+    statusEl.textContent = "Idle";
   }
 
   for (const target of rowTimerTargets) {
-    target.el.textContent = formatElapsed(target.startedAt);
+    const session = activeSessions[String(target.tabId)];
+    if (session) {
+      target.el.textContent = formatSessionTimerLabel(session);
+    }
   }
 }
 
@@ -192,6 +242,36 @@ async function handleStopAllClick() {
 }
 
 /**
+ * Toggle pause/resume state for the currently active recording tab.
+ * @returns {Promise<void>}
+ */
+async function handlePauseClick() {
+  if (activeTabId === null || isBusy || !activeSessions[String(activeTabId)]) {
+    return;
+  }
+
+  setError("");
+  isBusy = true;
+  render();
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "TOGGLE_PAUSE_RECORDING",
+      tabId: activeTabId,
+    });
+    if (!response || !response.ok) {
+      setError(response?.error || "Unable to pause or resume recording.");
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    setError(message);
+  } finally {
+    isBusy = false;
+    render();
+  }
+}
+
+/**
  * Render the `#activeListSection` DOM rows safely using `textContent`.
  */
 function renderActiveListSection() {
@@ -222,8 +302,16 @@ function renderActiveListSection() {
   }
 
   for (const { tabId, session } of entries) {
+    const rowClasses = ["active-row"];
+    if (tabId === activeTabId) {
+      rowClasses.push("current");
+    }
+    if (session.isPaused) {
+      rowClasses.push("paused");
+    }
+
     const rowEl = document.createElement("div");
-    rowEl.className = tabId === activeTabId ? "active-row current" : "active-row";
+    rowEl.className = rowClasses.join(" ");
 
     const focusBtnEl = document.createElement("button");
     focusBtnEl.type = "button";
@@ -234,7 +322,7 @@ function renderActiveListSection() {
     titleWrapEl.className = "session-title-wrap";
 
     const dotEl = document.createElement("span");
-    dotEl.className = "session-dot";
+    dotEl.className = session.isPaused ? "session-dot paused" : "session-dot";
 
     const titleEl = document.createElement("span");
     titleEl.className = "session-title";
@@ -243,9 +331,9 @@ function renderActiveListSection() {
     titleWrapEl.append(dotEl, titleEl);
 
     const rowTimerEl = document.createElement("span");
-    rowTimerEl.className = "session-timer";
-    rowTimerEl.textContent = formatElapsed(session.startedAt);
-    rowTimerTargets.push({ el: rowTimerEl, startedAt: session.startedAt });
+    rowTimerEl.className = session.isPaused ? "session-timer paused" : "session-timer";
+    rowTimerEl.textContent = formatSessionTimerLabel(session);
+    rowTimerTargets.push({ tabId, el: rowTimerEl });
 
     focusBtnEl.append(titleWrapEl, rowTimerEl);
     focusBtnEl.addEventListener("click", () => {
@@ -274,6 +362,7 @@ function render() {
   const currentSession =
     activeTabId !== null ? activeSessions[String(activeTabId)] : undefined;
   const isRecordingCurrent = Boolean(currentSession);
+  const isPausedCurrent = Boolean(currentSession?.isPaused);
 
   if (currentSession?.title) {
     tabTitleEl.textContent = currentSession.title;
@@ -292,16 +381,27 @@ function render() {
   }
 
   qualitySelectEl.disabled = isRecordingCurrent;
+  micCheckboxEl.disabled = isRecordingCurrent;
 
   if (isRecordingCurrent) {
-    statusPillEl.classList.add("recording");
-    statusTextEl.textContent = "Recording";
+    statusPillEl.classList.toggle("recording", !isPausedCurrent);
+    statusPillEl.classList.toggle("paused", isPausedCurrent);
+    timerEl.classList.toggle("paused", isPausedCurrent);
+
+    pauseBtnEl.classList.add("visible");
+    pauseBtnEl.textContent = isPausedCurrent ? "Resume" : "Pause";
+    pauseBtnEl.disabled = isBusy || activeTabId === null;
+
     toggleBtnEl.classList.add("recording");
-    toggleBtnEl.textContent = "Stop Recording";
+    toggleBtnEl.textContent = "Stop";
     toggleBtnEl.disabled = isBusy || activeTabId === null;
   } else {
-    statusPillEl.classList.remove("recording");
-    statusTextEl.textContent = "Idle";
+    statusPillEl.classList.remove("recording", "paused");
+    timerEl.classList.remove("paused");
+
+    pauseBtnEl.classList.remove("visible");
+    pauseBtnEl.disabled = true;
+
     toggleBtnEl.classList.remove("recording");
     toggleBtnEl.textContent = "Start Recording";
     toggleBtnEl.disabled =
@@ -309,11 +409,11 @@ function render() {
   }
 
   renderActiveListSection();
-  updateAllTimers();
+  updateTimers();
 
   if (totalActive > 0) {
     if (sharedTickIntervalId === null) {
-      sharedTickIntervalId = window.setInterval(updateAllTimers, TICK_INTERVAL_MS);
+      sharedTickIntervalId = window.setInterval(updateTimers, TICK_INTERVAL_MS);
     }
   } else {
     stopSharedTickLoop();
@@ -420,6 +520,10 @@ subfolderInputEl.addEventListener("change", () => {
   void chrome.storage.local.set({ downloadSubfolder: trimmed });
 });
 
+micCheckboxEl.addEventListener("change", () => {
+  void chrome.storage.local.set({ includeMic: micCheckboxEl.checked });
+});
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "local") {
     if (changes.videoBitsPerSecond) {
@@ -434,6 +538,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
           ? DEFAULT_SUBFOLDER
           : String(changes.downloadSubfolder.newValue);
       subfolderInputEl.value = nextFolder;
+    }
+    if (changes.includeMic) {
+      micCheckboxEl.checked = Boolean(changes.includeMic.newValue);
     }
     return;
   }
@@ -458,6 +565,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 });
 
+pauseBtnEl.addEventListener("click", () => {
+  void handlePauseClick();
+});
+
 toggleBtnEl.addEventListener("click", () => {
   void handleToggleClick();
 });
@@ -480,7 +591,7 @@ async function init() {
     const [tabs, storedSession, storedLocal] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       chrome.storage.session.get("activeSessions"),
-      chrome.storage.local.get(["videoBitsPerSecond", "downloadSubfolder"]),
+      chrome.storage.local.get(["videoBitsPerSecond", "downloadSubfolder", "includeMic"]),
     ]);
 
     const videoBitsPerSecond = normalizeBitrate(storedLocal.videoBitsPerSecond);
@@ -492,13 +603,18 @@ async function init() {
         : String(storedLocal.downloadSubfolder).slice(0, 40);
     subfolderInputEl.value = downloadSubfolder;
 
+    const includeMic = Boolean(storedLocal.includeMic);
+    micCheckboxEl.checked = includeMic;
+
     if (
       storedLocal.videoBitsPerSecond === undefined ||
-      storedLocal.downloadSubfolder === undefined
+      storedLocal.downloadSubfolder === undefined ||
+      storedLocal.includeMic === undefined
     ) {
       void chrome.storage.local.set({
         videoBitsPerSecond,
         downloadSubfolder,
+        includeMic,
       });
     }
 

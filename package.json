@@ -1,19 +1,27 @@
 {
   "name": "tab-stream-recorder",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "version": "1.2.0",
+  "description": "Cross-browser Manifest V3 tab audio, microphone, and video stream recorder with OPFS disk streaming.",
+  "main": "background.js",
   "directories": {
     "doc": "docs"
   },
   "scripts": {
+    "build:assets": "node scripts/generate-store-assets.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit -p jsconfig.json",
-    "validate:ext": "web-ext lint --source-dir . --ignore-files node_modules web-ext-artifacts package.json package-lock.json jsconfig.json eslint.config.mjs README.md LICENSE docs",
-    "build:zip": "web-ext build --source-dir . --overwrite-dest --ignore-files node_modules web-ext-artifacts package.json package-lock.json jsconfig.json eslint.config.mjs README.md LICENSE docs",
+    "validate:ext": "web-ext lint --source-dir . --ignore-files node_modules web-ext-artifacts scripts store-assets package.json package-lock.json jsconfig.json eslint.config.mjs README.md LICENSE docs",
+    "build:zip": "web-ext build --source-dir . --overwrite-dest --ignore-files node_modules web-ext-artifacts scripts store-assets package.json package-lock.json jsconfig.json eslint.config.mjs README.md LICENSE docs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": [],
+  "keywords": [
+    "browser-extension",
+    "manifest-v3",
+    "tab-capture",
+    "mediarecorder",
+    "opfs",
+    "webm"
+  ],
   "author": "",
   "license": "ISC",
   "type": "module",

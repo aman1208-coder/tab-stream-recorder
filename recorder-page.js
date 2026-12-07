@@ -5,6 +5,7 @@ import {
   removeOpfsArtifact,
   startRecordingSession,
   sweepOrphanedOpfsFiles,
+  togglePauseSession,
 } from "./recorder-engine.js";
 
 const statusBadgeEl = /** @type {HTMLDivElement} */ (document.getElementById("status-badge"));
@@ -28,6 +29,15 @@ const targetTitle = params.get("title") || "Display / Tab Stream";
 /** @type {number | null} */
 let startedAtMs = null;
 
+/** @type {boolean} */
+let isPausedState = false;
+
+/** @type {number | null} */
+let pausedAtMs = null;
+
+/** @type {number} */
+let totalPausedDurationMs = 0;
+
 /** @type {number | null} */
 let timerIntervalId = null;
 
@@ -36,12 +46,18 @@ targetTitleEl.textContent = targetTitle;
 void sweepOrphanedOpfsFiles();
 
 /**
- * Format elapsed milliseconds since `startedAt` as `MM:SS`.
- * @param {number} startedAt
+ * Format active elapsed milliseconds (excluding paused intervals) as `MM:SS`.
  * @returns {string}
  */
-function formatElapsed(startedAt) {
-  const totalSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+function formatActiveElapsed() {
+  if (startedAtMs === null) {
+    return "00:00";
+  }
+  const now = Date.now();
+  const ongoingPause =
+    isPausedState && pausedAtMs !== null ? Math.max(0, now - pausedAtMs) : 0;
+  const activeMs = Math.max(0, now - startedAtMs - totalPausedDurationMs - ongoingPause);
+  const totalSeconds = Math.floor(activeMs / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
@@ -78,6 +94,9 @@ function stopTimer() {
 function markRecordingStopped(haltedForLowStorage) {
   stopTimer();
   startedAtMs = null;
+  isPausedState = false;
+  pausedAtMs = null;
+  totalPausedDurationMs = 0;
   statusBadgeEl.classList.remove("recording");
   statusLabelEl.textContent = haltedForLowStorage ? "Low Disk Halt" : "Saving...";
   stopBtnEl.classList.remove("visible");
@@ -96,19 +115,22 @@ async function beginFallbackCapture() {
   startBtnEl.disabled = true;
 
   let videoBitsPerSecond = DEFAULT_VIDEO_BITS_PER_SECOND;
+  let includeMic = false;
   try {
-    const stored = await chrome.storage.local.get("videoBitsPerSecond");
+    const stored = await chrome.storage.local.get(["videoBitsPerSecond", "includeMic"]);
     if (typeof stored.videoBitsPerSecond === "number" && stored.videoBitsPerSecond > 0) {
       videoBitsPerSecond = stored.videoBitsPerSecond;
     }
+    includeMic = Boolean(stored.includeMic);
   } catch {
-    // Use default bitrate if storage lookup fails.
+    // Use defaults if storage lookup fails.
   }
 
   const result = await startRecordingSession({
     tabId: targetTabId,
     title: targetTitle,
     videoBitsPerSecond,
+    includeMic,
     sourceContext: "recorder-page",
     onStopCallback: ({ haltedForLowStorage }) => {
       markRecordingStopped(haltedForLowStorage);
@@ -122,17 +144,20 @@ async function beginFallbackCapture() {
   }
 
   startedAtMs = result.startedAt || Date.now();
+  isPausedState = false;
+  pausedAtMs = null;
+  totalPausedDurationMs = 0;
   statusBadgeEl.classList.add("recording");
   statusLabelEl.textContent = "Recording";
   startBtnEl.classList.add("hidden");
   stopBtnEl.classList.add("visible");
   stopBtnEl.disabled = false;
   hintTextEl.textContent =
-    "Recording directly to disk via OPFS. Click Stop & Save when finished, or stop sharing from the browser bar.";
+    "Recording directly to disk via OPFS. Click Stop & Save when finished, or pause/stop from the toolbar popup.";
 
   const updateClock = () => {
     if (startedAtMs !== null) {
-      timerEl.textContent = formatElapsed(startedAtMs);
+      timerEl.textContent = formatActiveElapsed();
     }
   };
   updateClock();
@@ -179,6 +204,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
     void beginFallbackCapture().then(sendResponse);
     return true;
+  }
+
+  if (message.type === "TOGGLE_PAUSE_RECORDING") {
+    const pauseId = typeof message.tabId === "number" ? message.tabId : targetTabId;
+    const pauseResult = togglePauseSession(pauseId);
+    if (pauseResult.ok && pauseId === targetTabId) {
+      isPausedState = Boolean(pauseResult.isPaused);
+      pausedAtMs = pauseResult.pausedAt ?? null;
+      totalPausedDurationMs =
+        typeof pauseResult.totalPausedMs === "number" ? pauseResult.totalPausedMs : 0;
+      statusLabelEl.textContent = isPausedState ? "Paused" : "Recording";
+      timerEl.textContent = formatActiveElapsed();
+    }
+    sendResponse(pauseResult);
+    return false;
   }
 
   if (message.type === "HALT_RECORDER") {

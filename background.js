@@ -1,7 +1,13 @@
 import { isChromiumTabCaptureSupported } from "./capture-adapter.js";
 
 /**
- * @typedef {{ startedAt: number, title: string }} RecordingSession
+ * @typedef {{
+ *   startedAt: number,
+ *   title: string,
+ *   isPaused: boolean,
+ *   pausedAt: number | null,
+ *   totalPausedMs: number
+ * }} RecordingSession
  * @typedef {Record<string, RecordingSession>} ActiveSessionsMap
  * @typedef {{
  *   url: string,
@@ -28,7 +34,8 @@ import { isChromiumTabCaptureSupported } from "./capture-adapter.js";
 
 const OFFSCREEN_PATH = "offscreen.html";
 const RECORDER_PAGE_PATH = "recorder-page.html";
-const BADGE_COLOR = "#D93025";
+const RECORDING_BADGE_COLOR = "#D93025";
+const PAUSED_BADGE_COLOR = "#F9AB00";
 const FINALIZE_TIMEOUT_MS = 15000;
 const DEFAULT_VIDEO_BITS_PER_SECOND = 4_000_000;
 const DEFAULT_DOWNLOAD_SUBFOLDER = "TabRecordings";
@@ -212,23 +219,28 @@ export function buildDownloadFilename(tabTitle, mimeType, rawSubfolder) {
 }
 
 /**
- * Read the user's preferred `videoBitsPerSecond` from `chrome.storage.local`.
- * @returns {Promise<number>}
+ * Read the user's preferred `videoBitsPerSecond` and `includeMic` settings from `chrome.storage.local`.
+ * @returns {Promise<{ videoBitsPerSecond: number, includeMic: boolean }>}
  */
-async function getStoredVideoBitrate() {
+async function getStoredCapturePreferences() {
   try {
-    const stored = await chrome.storage.local.get("videoBitsPerSecond");
+    const stored = await chrome.storage.local.get(["videoBitsPerSecond", "includeMic"]);
     const numeric =
       typeof stored.videoBitsPerSecond === "number"
         ? stored.videoBitsPerSecond
         : Number(stored.videoBitsPerSecond);
-    if (Number.isFinite(numeric) && numeric > 0) {
-      return Math.round(numeric);
-    }
+    const videoBitsPerSecond =
+      Number.isFinite(numeric) && numeric > 0
+        ? Math.round(numeric)
+        : DEFAULT_VIDEO_BITS_PER_SECOND;
+    const includeMic = Boolean(stored.includeMic);
+    return { videoBitsPerSecond, includeMic };
   } catch {
-    // Fall back to default 4 Mbps bitrate.
+    return {
+      videoBitsPerSecond: DEFAULT_VIDEO_BITS_PER_SECOND,
+      includeMic: false,
+    };
   }
-  return DEFAULT_VIDEO_BITS_PER_SECOND;
 }
 
 /**
@@ -528,16 +540,21 @@ async function getActiveSessions() {
 }
 
 /**
- * Update the extension toolbar badge with the exact active recording count (`1`, `2`, etc.) in `#D93025`.
+ * Update the extension toolbar badge count and color (`#F9AB00` amber when paused,
+ * `#D93025` red when actively recording).
+ *
  * @param {ActiveSessionsMap} activeSessions
  * @returns {Promise<void>}
  */
 async function updateBadgeCount(activeSessions) {
-  const count = Object.keys(activeSessions).length;
+  const entries = Object.values(activeSessions);
+  const count = entries.length;
   if (count === 0) {
     warnedMinimizedWindows.clear();
   }
-  await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR });
+  const allPaused = count > 0 && entries.every((entry) => Boolean(entry?.isPaused));
+  const color = allPaused ? PAUSED_BADGE_COLOR : RECORDING_BADGE_COLOR;
+  await chrome.action.setBadgeBackgroundColor({ color });
   await chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
 }
 
@@ -592,7 +609,7 @@ async function ensureOffscreen() {
     url: OFFSCREEN_PATH,
     reasons: [chrome.offscreen.Reason.USER_MEDIA],
     justification:
-      "Capture concurrent tab audio and video streams via getUserMedia, OPFS streaming, and MediaRecorder.",
+      "Capture concurrent tab and microphone audio/video streams via getUserMedia, OPFS streaming, and MediaRecorder.",
   });
 
   try {
@@ -706,10 +723,10 @@ async function resolveTargetActiveTab(candidateTab) {
  * Start recording a specific `tabId` after passing preflight DRM & URL checks.
  * @param {number} tabId
  * @param {string} [providedTitle]
- * @param {number} [explicitBitrate]
+ * @param {{ videoBitsPerSecond?: number, includeMic?: boolean }} [explicitPrefs]
  * @returns {Promise<StartCaptureResult>}
  */
-async function startCaptureForTab(tabId, providedTitle, explicitBitrate) {
+async function startCaptureForTab(tabId, providedTitle, explicitPrefs) {
   const existing = await getActiveSessions();
   if (existing[String(tabId)]) {
     return { ok: false, error: "This tab is already being recorded." };
@@ -732,12 +749,19 @@ async function startCaptureForTab(tabId, providedTitle, explicitBitrate) {
     };
   }
 
-  const [title, videoBitsPerSecond] = await Promise.all([
+  const [title, storedPrefs] = await Promise.all([
     resolveTabTitle(tabId, providedTitle),
-    typeof explicitBitrate === "number" && explicitBitrate > 0
-      ? Promise.resolve(explicitBitrate)
-      : getStoredVideoBitrate(),
+    explicitPrefs &&
+    typeof explicitPrefs.videoBitsPerSecond === "number" &&
+    typeof explicitPrefs.includeMic === "boolean"
+      ? Promise.resolve({
+          videoBitsPerSecond: explicitPrefs.videoBitsPerSecond,
+          includeMic: explicitPrefs.includeMic,
+        })
+      : getStoredCapturePreferences(),
   ]);
+
+  const { videoBitsPerSecond, includeMic } = storedPrefs;
 
   if (!isChromiumTabCaptureSupported()) {
     const query = new URLSearchParams({
@@ -780,6 +804,7 @@ async function startCaptureForTab(tabId, providedTitle, explicitBitrate) {
       streamId,
       title,
       videoBitsPerSecond,
+      includeMic,
     });
 
     if (!offscreenResponse || !offscreenResponse.ok) {
@@ -794,7 +819,13 @@ async function startCaptureForTab(tabId, providedTitle, explicitBitrate) {
     recentStoppedTitles.delete(tabId);
 
     await withActiveSessions(async (sessions) => {
-      sessions[String(tabId)] = { startedAt, title };
+      sessions[String(tabId)] = {
+        startedAt,
+        title,
+        isPaused: false,
+        pausedAt: null,
+        totalPausedMs: 0,
+      };
       await chrome.storage.session.set({ activeSessions: sessions });
       await updateBadgeCount(sessions);
     });
@@ -811,14 +842,14 @@ async function startCaptureForTab(tabId, providedTitle, explicitBitrate) {
 }
 
 /**
- * Read `videoBitsPerSecond` from `chrome.storage.local` and start recording the active tab.
+ * Read `videoBitsPerSecond` and `includeMic` from `chrome.storage.local` and start recording the active tab.
  * @param {chrome.tabs.Tab} [activeTab]
  * @returns {Promise<StartCaptureResult>}
  */
 async function startCaptureForActiveTab(activeTab) {
-  const [resolved, videoBitsPerSecond] = await Promise.all([
+  const [resolved, prefs] = await Promise.all([
     resolveTargetActiveTab(activeTab),
-    getStoredVideoBitrate(),
+    getStoredCapturePreferences(),
   ]);
   if (!resolved) {
     return {
@@ -827,7 +858,78 @@ async function startCaptureForActiveTab(activeTab) {
       error: "No active browser tab found to record.",
     };
   }
-  return startCaptureForTab(resolved.tabId, resolved.title, videoBitsPerSecond);
+  return startCaptureForTab(resolved.tabId, resolved.title, prefs);
+}
+
+/**
+ * Toggle pause/resume for a specific recording tab, updating `activeSessions` in
+ * `chrome.storage.session` and switching the toolbar badge between `#F9AB00` (paused) and `#D93025` (recording).
+ *
+ * @param {number} tabId
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   isPaused?: boolean,
+ *   pausedAt?: number | null,
+ *   totalPausedMs?: number,
+ *   error?: string
+ * }>}
+ */
+async function togglePauseForTab(tabId) {
+  const existingSessions = await getActiveSessions();
+  if (!existingSessions[String(tabId)]) {
+    return { ok: false, error: "This tab is not currently being recorded." };
+  }
+
+  const targetContext = isChromiumTabCaptureSupported() ? "offscreen" : "recorder-page";
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      target: targetContext,
+      type: "TOGGLE_PAUSE_RECORDING",
+      tabId,
+    });
+
+    if (!response || !response.ok) {
+      return {
+        ok: false,
+        error: response?.error || "Unable to toggle pause state for recording.",
+      };
+    }
+
+    const isPaused = Boolean(response.isPaused);
+    const pausedAt =
+      isPaused && typeof response.pausedAt === "number"
+        ? response.pausedAt
+        : isPaused
+          ? Date.now()
+          : null;
+    const totalPausedMs =
+      typeof response.totalPausedMs === "number" ? response.totalPausedMs : 0;
+
+    await withActiveSessions(async (sessions) => {
+      const current = sessions[String(tabId)];
+      if (current) {
+        sessions[String(tabId)] = {
+          ...current,
+          isPaused,
+          pausedAt,
+          totalPausedMs,
+        };
+        await chrome.storage.session.set({ activeSessions: sessions });
+      }
+      await updateBadgeCount(sessions);
+    });
+
+    return {
+      ok: true,
+      isPaused,
+      pausedAt,
+      totalPausedMs,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: message };
+  }
 }
 
 /**
@@ -961,7 +1063,13 @@ async function handleRegisterFallbackSession(payload, senderTabId) {
   recentStoppedTitles.delete(tabId);
 
   await withActiveSessions(async (sessions) => {
-    sessions[String(tabId)] = { startedAt, title };
+    sessions[String(tabId)] = {
+      startedAt,
+      title,
+      isPaused: false,
+      pausedAt: null,
+      totalPausedMs: 0,
+    };
     await chrome.storage.session.set({ activeSessions: sessions });
     await updateBadgeCount(sessions);
   });
@@ -1236,6 +1344,20 @@ chrome.commands.onCommand.addListener((command, tab) => {
     return;
   }
 
+  if (command === "pause-recording") {
+    void (async () => {
+      const target = await resolveTargetActiveTab(tab);
+      if (!target) {
+        return;
+      }
+      const sessions = await getActiveSessions();
+      if (sessions[String(target.tabId)]) {
+        await togglePauseForTab(target.tabId);
+      }
+    })();
+    return;
+  }
+
   if (command === "stop-all-recordings") {
     void stopAllCaptures();
   }
@@ -1389,6 +1511,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } else {
       void startCaptureForActiveTab().then(sendResponse);
     }
+    return true;
+  }
+
+  if (message.type === "TOGGLE_PAUSE_RECORDING") {
+    if (typeof message.tabId !== "number") {
+      sendResponse({ ok: false, error: "Invalid tabId for TOGGLE_PAUSE_RECORDING." });
+      return false;
+    }
+    void togglePauseForTab(message.tabId).then(sendResponse);
     return true;
   }
 
