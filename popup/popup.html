@@ -10,6 +10,7 @@
         --bg: #ffffff;
         --surface: #f4f6f8;
         --surface-hover: #eaeef2;
+        --input-bg: #ffffff;
         --text: #1f2328;
         --muted: #59636e;
         --border: #d0d7de;
@@ -27,6 +28,7 @@
           --bg: #161b22;
           --surface: #21262d;
           --surface-hover: #292f36;
+          --input-bg: #0d1117;
           --text: #e6edf3;
           --muted: #8b949e;
           --border: #30363d;
@@ -45,7 +47,7 @@
       body {
         margin: 0;
         padding: 16px;
-        width: 340px;
+        width: 348px;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         background: var(--bg);
         color: var(--text);
@@ -157,6 +159,49 @@
         text-align: center;
         letter-spacing: 0.04em;
         margin: 4px 0;
+      }
+
+      .prefs-grid {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin-bottom: 12px;
+        padding: 11px 12px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+      }
+
+      .pref-field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .pref-field label {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .pref-field select,
+      .pref-field input {
+        width: 100%;
+        padding: 7px 9px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+      }
+
+      .pref-field select:disabled,
+      .pref-field input:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
       }
 
       .toggle-btn {
@@ -368,6 +413,29 @@
       <div class="tab-label">Active Tab</div>
       <div id="tab-title" class="tab-title">Loading tab...</div>
       <div id="timer" class="timer">00:00</div>
+    </div>
+
+    <div class="prefs-grid">
+      <div class="pref-field">
+        <label for="qualitySelect">Video Quality</label>
+        <select id="qualitySelect">
+          <option value="2000000">720p — Balanced (2 Mbps)</option>
+          <option value="4000000" selected>1080p — High (4 Mbps)</option>
+          <option value="8000000">Source — Max (8 Mbps)</option>
+        </select>
+      </div>
+      <div class="pref-field">
+        <label for="subfolderInput">Save Folder</label>
+        <input
+          id="subfolderInput"
+          type="text"
+          maxlength="40"
+          placeholder="Downloads root"
+          value="TabRecordings"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </div>
     </div>
 
     <button id="toggleBtn" class="toggle-btn" type="button" disabled>

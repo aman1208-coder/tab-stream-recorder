@@ -9,8 +9,8 @@
   "scripts": {
     "lint": "eslint .",
     "typecheck": "tsc --noEmit -p jsconfig.json",
-    "validate:ext": "web-ext lint --source-dir . --ignore-files node_modules package.json package-lock.json jsconfig.json eslint.config.mjs docs",
-    "build:zip": "web-ext build --source-dir . --overwrite-dest --ignore-files node_modules package.json package-lock.json jsconfig.json eslint.config.mjs docs",
+    "validate:ext": "web-ext lint --source-dir . --ignore-files node_modules web-ext-artifacts package.json package-lock.json jsconfig.json eslint.config.mjs README.md LICENSE docs",
+    "build:zip": "web-ext build --source-dir . --overwrite-dest --ignore-files node_modules web-ext-artifacts package.json package-lock.json jsconfig.json eslint.config.mjs README.md LICENSE docs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

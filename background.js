@@ -30,6 +30,10 @@ const OFFSCREEN_PATH = "offscreen.html";
 const RECORDER_PAGE_PATH = "recorder-page.html";
 const BADGE_COLOR = "#D93025";
 const FINALIZE_TIMEOUT_MS = 15000;
+const DEFAULT_VIDEO_BITS_PER_SECOND = 4_000_000;
+const DEFAULT_DOWNLOAD_SUBFOLDER = "TabRecordings";
+
+const WINDOWS_RESERVED_DEVICE_PATTERN = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 
 const RESTRICTED_HOST_PATTERNS = [
   /^https:\/\/chromewebstore\.google\.com(\/|$)/i,
@@ -56,6 +60,9 @@ const fallbackRecorderTabs = new Map();
 /** @type {Map<number, ReturnType<typeof setTimeout>>} */
 const finalizingTabs = new Map();
 
+/** @type {Map<number, string>} */
+const recentStoppedTitles = new Map();
+
 /** @type {Set<number>} */
 const haltingDrmTabs = new Set();
 
@@ -78,6 +85,153 @@ function isRestrictedUrl(url) {
 }
 
 /**
+ * Sanitize a tab title into an OS-safe filename segment (Windows, macOS, Linux).
+ * Strips `<>:"/\|?*` and control characters, collapses underscores, trims edge dots/spaces,
+ * and guards against Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`).
+ *
+ * @param {string | undefined | null} rawTitle
+ * @param {number} [maxLength]
+ * @returns {string}
+ */
+export function sanitizeFilenameSegment(rawTitle, maxLength = 60) {
+  const source =
+    typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : "Tab_Recording";
+
+  const withoutControlChars = Array.from(source, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 32 || code === 127 ? "_" : ch;
+  }).join("");
+
+  let cleaned = withoutControlChars
+    .replace(/[<>:"/\\|?*]+/g, "_")
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[._\s]+|[._\s]+$/g, "")
+    .slice(0, maxLength)
+    .replace(/^[._\s]+|[._\s]+$/g, "");
+
+  if (!cleaned) {
+    cleaned = "Tab_Recording";
+  }
+
+  if (WINDOWS_RESERVED_DEVICE_PATTERN.test(cleaned)) {
+    cleaned = `_${cleaned}`.slice(0, maxLength);
+  }
+
+  return cleaned;
+}
+
+/**
+ * Sanitize a user-configured save subfolder relative to the browser's Downloads directory.
+ * Strips `..` traversal tokens, leading/trailing dots and slashes, OS-illegal characters,
+ * and Windows reserved device names.
+ *
+ * @param {string | undefined | null} rawFolder
+ * @returns {string}
+ */
+export function sanitizeSubfolderPath(rawFolder) {
+  if (typeof rawFolder !== "string" || !rawFolder.trim()) {
+    return "";
+  }
+
+  const normalized = rawFolder.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  /** @type {string[]} */
+  const safeSegments = [];
+
+  for (const rawSegment of segments) {
+    const trimmed = rawSegment.trim();
+    if (!trimmed || trimmed === "." || trimmed === "..") {
+      continue;
+    }
+
+    const withoutControl = Array.from(trimmed, (ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127 ? "_" : ch;
+    }).join("");
+
+    let cleaned = withoutControl
+      .replace(/\.\.+/g, "_")
+      .replace(/[<>:"/\\|?*]+/g, "_")
+      .replace(/\s+/g, "_")
+      .replace(/_+/g, "_")
+      .replace(/^[._\s]+|[._\s]+$/g, "")
+      .slice(0, 40)
+      .replace(/^[._\s]+|[._\s]+$/g, "");
+
+    if (!cleaned || cleaned === "." || cleaned === "..") {
+      continue;
+    }
+
+    if (WINDOWS_RESERVED_DEVICE_PATTERN.test(cleaned)) {
+      cleaned = `_${cleaned}`.slice(0, 40);
+    }
+
+    safeSegments.push(cleaned);
+  }
+
+  return safeSegments.join("/");
+}
+
+/**
+ * Format a local wall-clock `Date` as `YYYY-MM-DD_HH-mm-ss`.
+ *
+ * @param {Date} [date]
+ * @returns {string}
+ */
+export function formatLocalTimestamp(date = new Date()) {
+  /** @param {number} n */
+  const pad = (n) => String(n).padStart(2, "0");
+  const yyyy = date.getFullYear();
+  const mm = pad(date.getMonth() + 1);
+  const dd = pad(date.getDate());
+  const hh = pad(date.getHours());
+  const min = pad(date.getMinutes());
+  const ss = pad(date.getSeconds());
+  return `${yyyy}-${mm}-${dd}_${hh}-${min}-${ss}`;
+}
+
+/**
+ * Build a sanitized relative download path `<SaveFolder>/<Sanitized_Title>_<YYYY-MM-DD_HH-mm-ss>.<ext>`.
+ *
+ * @param {string | undefined | null} tabTitle
+ * @param {string | undefined | null} mimeType
+ * @param {string | undefined | null} rawSubfolder
+ * @returns {string}
+ */
+export function buildDownloadFilename(tabTitle, mimeType, rawSubfolder) {
+  const ext =
+    typeof mimeType === "string" && mimeType.toLowerCase().includes("mp4")
+      ? "mp4"
+      : "webm";
+  const safeTitle = sanitizeFilenameSegment(tabTitle, 60);
+  const timestamp = formatLocalTimestamp();
+  const filename = `${safeTitle}_${timestamp}.${ext}`;
+  const safeFolder = sanitizeSubfolderPath(rawSubfolder);
+  return safeFolder ? `${safeFolder}/${filename}` : filename;
+}
+
+/**
+ * Read the user's preferred `videoBitsPerSecond` from `chrome.storage.local`.
+ * @returns {Promise<number>}
+ */
+async function getStoredVideoBitrate() {
+  try {
+    const stored = await chrome.storage.local.get("videoBitsPerSecond");
+    const numeric =
+      typeof stored.videoBitsPerSecond === "number"
+        ? stored.videoBitsPerSecond
+        : Number(stored.videoBitsPerSecond);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return Math.round(numeric);
+    }
+  } catch {
+    // Fall back to default 4 Mbps bitrate.
+  }
+  return DEFAULT_VIDEO_BITS_PER_SECOND;
+}
+
+/**
  * Track a tab whose MediaRecorder is flushing final OPFS chunks prior to `RECORDING_READY`
  * so the offscreen document is not closed prematurely during multi-tab stop/start transitions.
  * @param {number} tabId
@@ -89,6 +243,7 @@ function markTabFinalizing(tabId) {
   }
   const timer = setTimeout(() => {
     finalizingTabs.delete(tabId);
+    recentStoppedTitles.delete(tabId);
     void maybeCloseOffscreen();
   }, FINALIZE_TIMEOUT_MS);
   finalizingTabs.set(tabId, timer);
@@ -495,29 +650,6 @@ async function maybeCloseOffscreen() {
 }
 
 /**
- * Sanitize a tab title into a safe download filename.
- * @param {string | undefined} rawTitle
- * @param {number} tabId
- * @param {string} [extension]
- * @returns {string}
- */
-function buildRecordingFilename(rawTitle, tabId, extension = "webm") {
-  const safeExt = extension === "mp4" ? "mp4" : "webm";
-  const cleanedChars = Array.from(rawTitle || `tab-${tabId}`, (ch) =>
-    ch.charCodeAt(0) < 32 ? "_" : ch
-  ).join("");
-  const base = cleanedChars
-    .replace(/[<>:"/\\|?*]/g, "_")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^[-_.]+|[-_.]+$/g, "")
-    .slice(0, 60);
-  const stem = base || `tab-${tabId}`;
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  return `${stem}-${stamp}.${safeExt}`;
-}
-
-/**
  * Resolve a tab's human-readable title.
  * @param {number} tabId
  * @param {string | undefined} providedTitle
@@ -574,9 +706,10 @@ async function resolveTargetActiveTab(candidateTab) {
  * Start recording a specific `tabId` after passing preflight DRM & URL checks.
  * @param {number} tabId
  * @param {string} [providedTitle]
+ * @param {number} [explicitBitrate]
  * @returns {Promise<StartCaptureResult>}
  */
-async function startCaptureForTab(tabId, providedTitle) {
+async function startCaptureForTab(tabId, providedTitle, explicitBitrate) {
   const existing = await getActiveSessions();
   if (existing[String(tabId)]) {
     return { ok: false, error: "This tab is already being recorded." };
@@ -599,7 +732,12 @@ async function startCaptureForTab(tabId, providedTitle) {
     };
   }
 
-  const title = await resolveTabTitle(tabId, providedTitle);
+  const [title, videoBitsPerSecond] = await Promise.all([
+    resolveTabTitle(tabId, providedTitle),
+    typeof explicitBitrate === "number" && explicitBitrate > 0
+      ? Promise.resolve(explicitBitrate)
+      : getStoredVideoBitrate(),
+  ]);
 
   if (!isChromiumTabCaptureSupported()) {
     const query = new URLSearchParams({
@@ -641,6 +779,7 @@ async function startCaptureForTab(tabId, providedTitle) {
       tabId,
       streamId,
       title,
+      videoBitsPerSecond,
     });
 
     if (!offscreenResponse || !offscreenResponse.ok) {
@@ -651,6 +790,8 @@ async function startCaptureForTab(tabId, providedTitle) {
       typeof offscreenResponse.startedAt === "number"
         ? offscreenResponse.startedAt
         : Date.now();
+
+    recentStoppedTitles.delete(tabId);
 
     await withActiveSessions(async (sessions) => {
       sessions[String(tabId)] = { startedAt, title };
@@ -670,12 +811,15 @@ async function startCaptureForTab(tabId, providedTitle) {
 }
 
 /**
- * Start recording the currently active browser tab.
+ * Read `videoBitsPerSecond` from `chrome.storage.local` and start recording the active tab.
  * @param {chrome.tabs.Tab} [activeTab]
  * @returns {Promise<StartCaptureResult>}
  */
 async function startCaptureForActiveTab(activeTab) {
-  const resolved = await resolveTargetActiveTab(activeTab);
+  const [resolved, videoBitsPerSecond] = await Promise.all([
+    resolveTargetActiveTab(activeTab),
+    getStoredVideoBitrate(),
+  ]);
   if (!resolved) {
     return {
       ok: false,
@@ -683,7 +827,7 @@ async function startCaptureForActiveTab(activeTab) {
       error: "No active browser tab found to record.",
     };
   }
-  return startCaptureForTab(resolved.tabId, resolved.title);
+  return startCaptureForTab(resolved.tabId, resolved.title, videoBitsPerSecond);
 }
 
 /**
@@ -696,10 +840,14 @@ async function stopCaptureForTab(tabId) {
     void stopMidSessionDrmMonitor(tabId);
 
     const existing = await getActiveSessions();
-    const wasActive = Boolean(existing[String(tabId)]);
+    const activeEntry = existing[String(tabId)];
     const isChromium = isChromiumTabCaptureSupported();
 
-    if (wasActive && isChromium) {
+    if (activeEntry?.title) {
+      recentStoppedTitles.set(tabId, activeEntry.title);
+    }
+
+    if (activeEntry && isChromium) {
       markTabFinalizing(tabId);
     }
 
@@ -715,6 +863,9 @@ async function stopCaptureForTab(tabId) {
     }
 
     await withActiveSessions(async (sessions) => {
+      if (sessions[String(tabId)]?.title) {
+        recentStoppedTitles.set(tabId, sessions[String(tabId)].title);
+      }
       if (sessions[String(tabId)]) {
         delete sessions[String(tabId)];
         await chrome.storage.session.set({ activeSessions: sessions });
@@ -746,6 +897,13 @@ async function stopAllCaptures() {
       return { ok: true, stoppedCount: 0 };
     }
 
+    for (const id of tabIds) {
+      const entry = currentSessions[String(id)];
+      if (entry?.title) {
+        recentStoppedTitles.set(id, entry.title);
+      }
+    }
+
     await Promise.allSettled(tabIds.map((id) => stopMidSessionDrmMonitor(id)));
 
     const isChromium = isChromiumTabCaptureSupported();
@@ -767,7 +925,13 @@ async function stopAllCaptures() {
       }
     }
 
-    await withActiveSessions(async () => {
+    await withActiveSessions(async (sessions) => {
+      for (const [idKey, session] of Object.entries(sessions)) {
+        const numericId = Number(idKey);
+        if (Number.isFinite(numericId) && session?.title) {
+          recentStoppedTitles.set(numericId, session.title);
+        }
+      }
       await chrome.storage.session.set({ activeSessions: {} });
       await updateBadgeCount({});
     });
@@ -793,6 +957,8 @@ async function handleRegisterFallbackSession(payload, senderTabId) {
   if (typeof senderTabId === "number") {
     fallbackRecorderTabs.set(tabId, senderTabId);
   }
+
+  recentStoppedTitles.delete(tabId);
 
   await withActiveSessions(async (sessions) => {
     sessions[String(tabId)] = { startedAt, title };
@@ -846,6 +1012,9 @@ async function handleLowStorageHalt(payload) {
   if (typeof tabId === "number") {
     void stopMidSessionDrmMonitor(tabId);
     await withActiveSessions(async (sessions) => {
+      if (sessions[String(tabId)]?.title) {
+        recentStoppedTitles.set(tabId, sessions[String(tabId)].title);
+      }
       if (sessions[String(tabId)]) {
         delete sessions[String(tabId)];
         await chrome.storage.session.set({ activeSessions: sessions });
@@ -888,28 +1057,38 @@ async function forwardCleanupOpfs(sourceContext, url, opfsName) {
 }
 
 /**
- * Trigger file download once `recorder-engine.js` emits `RECORDING_READY`.
+ * Trigger file download once `recorder-engine.js` emits `RECORDING_READY`,
+ * capturing the tab's title before deleting `activeSessions[msg.tabId]` and applying
+ * sanitized `<SaveFolder>/<Sanitized_Title>_<YYYY-MM-DD_HH-mm-ss>.<ext>` naming.
+ *
  * @param {{
  *   tabId: number,
  *   url: string,
  *   opfsName?: string,
  *   title?: string,
  *   filename?: string,
+ *   mimeType?: string,
  *   extension?: string,
  *   sourceContext?: "offscreen" | "recorder-page"
- * }} payload
+ * }} msg
  * @returns {Promise<{ ok: boolean, downloadId?: number, error?: string }>}
  */
-async function handleRecordingReady(payload) {
-  const { tabId, url, opfsName, title, filename, extension } = payload;
+async function handleRecordingReady(msg) {
+  const { tabId, url, opfsName, title, filename, mimeType, extension } = msg;
   const sourceContext =
-    payload.sourceContext === "recorder-page" ? "recorder-page" : "offscreen";
+    msg.sourceContext === "recorder-page" ? "recorder-page" : "offscreen";
 
   clearTabFinalizing(tabId);
   fallbackRecorderTabs.delete(tabId);
   void stopMidSessionDrmMonitor(tabId);
 
+  /** @type {string} */
+  let capturedSessionTitle = "";
+
   await withActiveSessions(async (sessions) => {
+    if (sessions[String(tabId)]?.title) {
+      capturedSessionTitle = sessions[String(tabId)].title;
+    }
     if (sessions[String(tabId)]) {
       delete sessions[String(tabId)];
       await chrome.storage.session.set({ activeSessions: sessions });
@@ -917,10 +1096,30 @@ async function handleRecordingReady(payload) {
     await updateBadgeCount(sessions);
   });
 
+  const cachedStoppedTitle = recentStoppedTitles.get(tabId) || "";
+  recentStoppedTitles.delete(tabId);
+
+  const effectiveTitle =
+    capturedSessionTitle || cachedStoppedTitle || title || `Tab_${tabId}`;
+
+  let rawSubfolder = DEFAULT_DOWNLOAD_SUBFOLDER;
+  try {
+    const localPrefs = await chrome.storage.local.get("downloadSubfolder");
+    rawSubfolder =
+      localPrefs.downloadSubfolder === undefined
+        ? DEFAULT_DOWNLOAD_SUBFOLDER
+        : String(localPrefs.downloadSubfolder);
+  } catch {
+    rawSubfolder = DEFAULT_DOWNLOAD_SUBFOLDER;
+  }
+
+  const effectiveMimeType =
+    mimeType || (extension === "mp4" ? "video/mp4" : "video/webm");
+
   const resolvedFilename =
     filename && filename.trim()
       ? filename.trim()
-      : buildRecordingFilename(title, tabId, extension || "webm");
+      : buildDownloadFilename(effectiveTitle, effectiveMimeType, rawSubfolder);
 
   try {
     const downloadId = await chrome.downloads.download({

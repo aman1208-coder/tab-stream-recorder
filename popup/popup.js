@@ -4,12 +4,21 @@
  */
 
 const TICK_INTERVAL_MS = 500;
+const DEFAULT_VIDEO_BITRATE = 4_000_000;
+const ALLOWED_BITRATES = new Set([2_000_000, 4_000_000, 8_000_000]);
+const DEFAULT_SUBFOLDER = "TabRecordings";
 
 const statusPillEl = /** @type {HTMLDivElement} */ (document.getElementById("status-pill"));
 const statusTextEl = /** @type {HTMLSpanElement} */ (document.getElementById("status-text"));
 const warningEl = /** @type {HTMLDivElement} */ (document.getElementById("warning"));
 const tabTitleEl = /** @type {HTMLDivElement} */ (document.getElementById("tab-title"));
 const timerEl = /** @type {HTMLDivElement} */ (document.getElementById("timer"));
+const qualitySelectEl = /** @type {HTMLSelectElement} */ (
+  document.getElementById("qualitySelect")
+);
+const subfolderInputEl = /** @type {HTMLInputElement} */ (
+  document.getElementById("subfolderInput")
+);
 const toggleBtnEl = /** @type {HTMLButtonElement} */ (document.getElementById("toggleBtn"));
 const activeListSectionEl = /** @type {HTMLElement} */ (
   document.getElementById("activeListSection")
@@ -44,6 +53,16 @@ let isCheckingDrm = false;
 
 /** @type {string} */
 let warningMessage = "";
+
+/**
+ * Normalize a stored bitrate preference to one of the supported presets.
+ * @param {unknown} rawValue
+ * @returns {number}
+ */
+function normalizeBitrate(rawValue) {
+  const numeric = typeof rawValue === "number" ? rawValue : Number(rawValue);
+  return ALLOWED_BITRATES.has(numeric) ? numeric : DEFAULT_VIDEO_BITRATE;
+}
 
 /**
  * Format elapsed milliseconds since `startedAt` as `MM:SS`.
@@ -272,6 +291,8 @@ function render() {
     warningEl.classList.remove("visible");
   }
 
+  qualitySelectEl.disabled = isRecordingCurrent;
+
   if (isRecordingCurrent) {
     statusPillEl.classList.add("recording");
     statusTextEl.textContent = "Recording";
@@ -382,7 +403,41 @@ async function handleToggleClick() {
   }
 }
 
+qualitySelectEl.addEventListener("change", () => {
+  const videoBitsPerSecond = normalizeBitrate(qualitySelectEl.value);
+  qualitySelectEl.value = String(videoBitsPerSecond);
+  void chrome.storage.local.set({ videoBitsPerSecond });
+});
+
+subfolderInputEl.addEventListener("input", () => {
+  const trimmed = subfolderInputEl.value.slice(0, 40).trim();
+  void chrome.storage.local.set({ downloadSubfolder: trimmed });
+});
+
+subfolderInputEl.addEventListener("change", () => {
+  const trimmed = subfolderInputEl.value.slice(0, 40).trim();
+  subfolderInputEl.value = trimmed;
+  void chrome.storage.local.set({ downloadSubfolder: trimmed });
+});
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local") {
+    if (changes.videoBitsPerSecond) {
+      qualitySelectEl.value = String(normalizeBitrate(changes.videoBitsPerSecond.newValue));
+    }
+    if (
+      changes.downloadSubfolder &&
+      document.activeElement !== subfolderInputEl
+    ) {
+      const nextFolder =
+        changes.downloadSubfolder.newValue === undefined
+          ? DEFAULT_SUBFOLDER
+          : String(changes.downloadSubfolder.newValue);
+      subfolderInputEl.value = nextFolder;
+    }
+    return;
+  }
+
   if (areaName !== "session" || !changes.activeSessions) {
     return;
   }
@@ -416,15 +471,36 @@ window.addEventListener("unload", () => {
 });
 
 /**
- * Initialize stateless popup state from the active tab, `chrome.storage.session`, and `CHECK_DRM`.
+ * Initialize stateless popup state from the active tab, `chrome.storage.session`,
+ * `chrome.storage.local` preferences, and `CHECK_DRM`.
  * @returns {Promise<void>}
  */
 async function init() {
   try {
-    const [tabs, stored] = await Promise.all([
+    const [tabs, storedSession, storedLocal] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       chrome.storage.session.get("activeSessions"),
+      chrome.storage.local.get(["videoBitsPerSecond", "downloadSubfolder"]),
     ]);
+
+    const videoBitsPerSecond = normalizeBitrate(storedLocal.videoBitsPerSecond);
+    qualitySelectEl.value = String(videoBitsPerSecond);
+
+    const downloadSubfolder =
+      storedLocal.downloadSubfolder === undefined
+        ? DEFAULT_SUBFOLDER
+        : String(storedLocal.downloadSubfolder).slice(0, 40);
+    subfolderInputEl.value = downloadSubfolder;
+
+    if (
+      storedLocal.videoBitsPerSecond === undefined ||
+      storedLocal.downloadSubfolder === undefined
+    ) {
+      void chrome.storage.local.set({
+        videoBitsPerSecond,
+        downloadSubfolder,
+      });
+    }
 
     const currentTab = tabs[0];
     if (currentTab && typeof currentTab.id === "number") {
@@ -444,7 +520,7 @@ async function init() {
     }
 
     activeSessions = /** @type {ActiveSessionsMap} */ (
-      stored.activeSessions ? { ...stored.activeSessions } : {}
+      storedSession.activeSessions ? { ...storedSession.activeSessions } : {}
     );
 
     render();

@@ -1,8 +1,9 @@
 import {
+  DEFAULT_VIDEO_BITS_PER_SECOND,
   haltAllRecorders,
   haltRecorder,
-  initRecorder,
   removeOpfsArtifact,
+  startRecordingSession,
   sweepOrphanedOpfsFiles,
 } from "./recorder-engine.js";
 
@@ -94,9 +95,20 @@ async function beginFallbackCapture() {
   setError("");
   startBtnEl.disabled = true;
 
-  const result = await initRecorder({
+  let videoBitsPerSecond = DEFAULT_VIDEO_BITS_PER_SECOND;
+  try {
+    const stored = await chrome.storage.local.get("videoBitsPerSecond");
+    if (typeof stored.videoBitsPerSecond === "number" && stored.videoBitsPerSecond > 0) {
+      videoBitsPerSecond = stored.videoBitsPerSecond;
+    }
+  } catch {
+    // Use default bitrate if storage lookup fails.
+  }
+
+  const result = await startRecordingSession({
     tabId: targetTabId,
     title: targetTitle,
+    videoBitsPerSecond,
     sourceContext: "recorder-page",
     onStopCallback: ({ haltedForLowStorage }) => {
       markRecordingStopped(haltedForLowStorage);

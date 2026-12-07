@@ -1,8 +1,9 @@
 import {
+  DEFAULT_VIDEO_BITS_PER_SECOND,
   haltAllRecorders,
   haltRecorder,
-  initRecorder,
   removeOpfsArtifact,
+  startRecordingSession,
   sweepOrphanedOpfsFiles,
 } from "./recorder-engine.js";
 
@@ -22,10 +23,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ ok: false, error: "Invalid tabId or streamId for INIT_RECORDER." });
       return false;
     }
-    void initRecorder({
+    const bitrate =
+      typeof message.videoBitsPerSecond === "number"
+        ? message.videoBitsPerSecond
+        : DEFAULT_VIDEO_BITS_PER_SECOND;
+
+    void startRecordingSession({
       tabId: message.tabId,
       streamId: message.streamId,
       title: message.title,
+      videoBitsPerSecond: bitrate,
       sourceContext: "offscreen",
     }).then(sendResponse);
     return true;

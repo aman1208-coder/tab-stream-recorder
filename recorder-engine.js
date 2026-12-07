@@ -12,17 +12,19 @@ import { patchWebmDuration } from "./webm-duration-fix.js";
  *   title: string,
  *   opfsName: string,
  *   startedAt: number,
+ *   videoBitsPerSecond: number,
  *   stream: MediaStream,
  *   audioPassthrough: AudioPassthrough | null,
  *   recorder: MediaRecorder
  * }} ActiveRecorderEntry
  */
 
+export const DEFAULT_VIDEO_BITS_PER_SECOND = 4_000_000;
+
 const CHUNK_TIMESLICE_MS = 2000;
 const STORAGE_CHECK_CHUNK_INTERVAL = 5;
 const MIN_FREE_DISK_BYTES = 150 * 1024 * 1024; // 150 MB
 const HEADROOM_SECONDS = 30;
-const DEFAULT_ESTIMATED_BYTES_PER_SEC = Math.ceil((2_500_000 + 128_000) / 8);
 
 const MIME_CANDIDATES = [
   "video/mp4;codecs=avc1,opus",
@@ -44,13 +46,30 @@ export const sessions = new Map();
 const startingTabs = new Set();
 
 /**
- * Create a `MediaRecorder` using the best supported container/codec combination.
+ * Normalize a candidate bitrate in bits per second, falling back to `4_000_000` (4 Mbps).
+ *
+ * @param {unknown} rawBitrate
+ * @returns {number}
+ */
+function normalizeBitrate(rawBitrate) {
+  const numeric = typeof rawBitrate === "number" ? rawBitrate : Number(rawBitrate);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.round(numeric);
+  }
+  return DEFAULT_VIDEO_BITS_PER_SECOND;
+}
+
+/**
+ * Create a `MediaRecorder` using the best supported container/codec combination and target bitrate.
  * Order: MP4 (AVC1+Opus) -> WebM (VP9+Opus) -> WebM (VP8+Opus) -> WebM -> browser default.
  *
  * @param {MediaStream} stream
+ * @param {number} [bitrate]
  * @returns {MediaRecorder}
  */
-export function createResilientRecorder(stream) {
+export function createResilientRecorder(stream, bitrate = DEFAULT_VIDEO_BITS_PER_SECOND) {
+  const videoBitsPerSecond = normalizeBitrate(bitrate);
+
   for (const mimeType of MIME_CANDIDATES) {
     if (
       typeof MediaRecorder !== "undefined" &&
@@ -58,13 +77,18 @@ export function createResilientRecorder(stream) {
       MediaRecorder.isTypeSupported(mimeType)
     ) {
       try {
-        return new MediaRecorder(stream, { mimeType });
+        return new MediaRecorder(stream, { mimeType, videoBitsPerSecond });
       } catch {
         // Candidate failed for this track configuration; fall through to next codec.
       }
     }
   }
-  return new MediaRecorder(stream);
+
+  try {
+    return new MediaRecorder(stream, { videoBitsPerSecond });
+  } catch {
+    return new MediaRecorder(stream);
+  }
 }
 
 /**
@@ -118,18 +142,24 @@ function releaseMediaResources(stream, audioPassthrough) {
 }
 
 /**
- * Evaluate free storage space against the 150 MB floor + 30 seconds of bitrate headroom.
+ * Evaluate free storage space against `150 MB + Math.ceil((bitrate / 8) * 30)`
+ * (and observed byte rate if higher).
  *
+ * @param {number} bitrate
  * @param {number} bytesWritten
  * @param {number} startedAt
  * @returns {Promise<{ low: boolean, freeBytes: number, requiredBytes: number }>}
  */
-async function checkStorageHeadroom(bytesWritten, startedAt) {
+async function checkStorageHeadroom(bitrate, bytesWritten, startedAt) {
+  const targetBitrate = normalizeBitrate(bitrate);
+  const configuredHeadroom = Math.ceil((targetBitrate / 8) * HEADROOM_SECONDS);
+  const baseRequiredBytes = MIN_FREE_DISK_BYTES + configuredHeadroom;
+
   if (!navigator.storage || typeof navigator.storage.estimate !== "function") {
     return {
       low: false,
       freeBytes: Number.POSITIVE_INFINITY,
-      requiredBytes: MIN_FREE_DISK_BYTES,
+      requiredBytes: baseRequiredBytes,
     };
   }
 
@@ -146,15 +176,15 @@ async function checkStorageHeadroom(bytesWritten, startedAt) {
       return {
         low: false,
         freeBytes: Number.POSITIVE_INFINITY,
-        requiredBytes: MIN_FREE_DISK_BYTES,
+        requiredBytes: baseRequiredBytes,
       };
     }
 
     const freeBytes = Math.max(0, quota - usage);
     const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
-    const bytesPerSec =
-      bytesWritten > 0 ? bytesWritten / elapsedSec : DEFAULT_ESTIMATED_BYTES_PER_SEC;
-    const headroomBytes = Math.ceil(bytesPerSec * HEADROOM_SECONDS);
+    const observedHeadroom =
+      bytesWritten > 0 ? Math.ceil((bytesWritten / elapsedSec) * HEADROOM_SECONDS) : 0;
+    const headroomBytes = Math.max(configuredHeadroom, observedHeadroom);
     const requiredBytes = MIN_FREE_DISK_BYTES + headroomBytes;
 
     return {
@@ -166,7 +196,7 @@ async function checkStorageHeadroom(bytesWritten, startedAt) {
     return {
       low: false,
       freeBytes: Number.POSITIVE_INFINITY,
-      requiredBytes: MIN_FREE_DISK_BYTES,
+      requiredBytes: baseRequiredBytes,
     };
   }
 }
@@ -236,12 +266,13 @@ export async function removeOpfsArtifact(url, opfsName) {
 }
 
 /**
- * Initialize a disk-backed OPFS recording session for a tab or display stream.
+ * Start a disk-backed OPFS recording session for a tab or display stream.
  *
  * @param {{
  *   tabId: number,
  *   streamId?: string,
  *   title?: string,
+ *   videoBitsPerSecond?: number,
  *   sourceContext?: "offscreen" | "recorder-page",
  *   onStopCallback?: (info: { tabId: number, haltedForLowStorage: boolean }) => void
  * }} options
@@ -251,14 +282,16 @@ export async function removeOpfsArtifact(url, opfsName) {
  *   mimeType?: string,
  *   extension?: string,
  *   opfsName?: string,
+ *   videoBitsPerSecond?: number,
  *   code?: string,
  *   error?: string
  * }>}
  */
-export async function initRecorder({
+export async function startRecordingSession({
   tabId,
   streamId,
   title,
+  videoBitsPerSecond = DEFAULT_VIDEO_BITS_PER_SECOND,
   sourceContext = "offscreen",
   onStopCallback,
 }) {
@@ -268,13 +301,15 @@ export async function initRecorder({
 
   startingTabs.add(tabId);
 
+  const bitrate = normalizeBitrate(videoBitsPerSecond);
   const resolvedTitle = title && title.trim() ? title.trim() : `Tab ${tabId}`;
   const preflightTime = Date.now();
-  const preflight = await checkStorageHeadroom(0, preflightTime);
+  const preflight = await checkStorageHeadroom(bitrate, 0, preflightTime);
 
   if (preflight.low) {
     const freeMb = Math.floor(preflight.freeBytes / (1024 * 1024));
-    const reason = `Insufficient free disk space (${freeMb} MB available; requires 150 MB + 30s bitrate headroom).`;
+    const reqMb = Math.ceil(preflight.requiredBytes / (1024 * 1024));
+    const reason = `Insufficient free disk space (${freeMb} MB available; requires at least ${reqMb} MB for 150 MB floor + 30s bitrate headroom).`;
     void chrome.runtime
       .sendMessage({
         type: "LOW_STORAGE_HALT",
@@ -306,7 +341,7 @@ export async function initRecorder({
       audioPassthrough = await restoreAudio(stream);
     }
 
-    const recorder = createResilientRecorder(stream);
+    const recorder = createResilientRecorder(stream, bitrate);
     const mimeType = recorder.mimeType || "video/webm";
     const extension = mimeType.toLowerCase().includes("mp4") ? "mp4" : "webm";
 
@@ -340,7 +375,7 @@ export async function initRecorder({
       }
       haltedForLowStorage = true;
       const freeMb = Math.floor(freeBytes / (1024 * 1024));
-      const reason = `Recording stopped automatically because free disk space dropped to ${freeMb} MB (below 150 MB + 30s headroom).`;
+      const reason = `Recording stopped automatically because free disk space dropped to ${freeMb} MB (below 150 MB + 30s bitrate headroom).`;
       void chrome.runtime
         .sendMessage({
           type: "LOW_STORAGE_HALT",
@@ -376,12 +411,12 @@ export async function initRecorder({
           await capturedWritable.write(chunk);
           bytesWritten += chunk.size;
         } catch {
-          triggerLowStorageHalt(0, MIN_FREE_DISK_BYTES);
+          triggerLowStorageHalt(0, MIN_FREE_DISK_BYTES + Math.ceil((bitrate / 8) * HEADROOM_SECONDS));
           return;
         }
 
         if (chunkIndex % STORAGE_CHECK_CHUNK_INTERVAL === 0 && !haltedForLowStorage) {
-          const check = await checkStorageHeadroom(bytesWritten, startedAt);
+          const check = await checkStorageHeadroom(bitrate, bytesWritten, startedAt);
           if (check.low) {
             triggerLowStorageHalt(check.freeBytes, check.requiredBytes);
           }
@@ -457,6 +492,7 @@ export async function initRecorder({
       title: resolvedTitle,
       opfsName: capturedOpfsName,
       startedAt,
+      videoBitsPerSecond: bitrate,
       stream: capturedStream,
       audioPassthrough: capturedAudioPassthrough,
       recorder,
@@ -468,6 +504,7 @@ export async function initRecorder({
       mimeType,
       extension,
       opfsName: capturedOpfsName,
+      videoBitsPerSecond: bitrate,
     };
   } catch (err) {
     releaseMediaResources(stream, audioPassthrough);
@@ -487,6 +524,8 @@ export async function initRecorder({
     startingTabs.delete(tabId);
   }
 }
+
+export const initRecorder = startRecordingSession;
 
 /**
  * Halt an active recording session for `tabId`, flushing pending OPFS writes and triggering `RECORDING_READY`.
