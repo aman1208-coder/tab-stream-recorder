@@ -5,9 +5,10 @@
 
 const statusPillEl = /** @type {HTMLDivElement} */ (document.getElementById("status-pill"));
 const statusTextEl = /** @type {HTMLSpanElement} */ (document.getElementById("status-text"));
+const warningEl = /** @type {HTMLDivElement} */ (document.getElementById("warning"));
 const tabTitleEl = /** @type {HTMLDivElement} */ (document.getElementById("tab-title"));
 const timerEl = /** @type {HTMLDivElement} */ (document.getElementById("timer"));
-const toggleBtnEl = /** @type {HTMLButtonElement} */ (document.getElementById("toggle-btn"));
+const toggleBtnEl = /** @type {HTMLButtonElement} */ (document.getElementById("toggleBtn"));
 const activeCountEl = /** @type {HTMLDivElement} */ (document.getElementById("active-count"));
 const errorBannerEl = /** @type {HTMLDivElement} */ (document.getElementById("error-banner"));
 
@@ -26,6 +27,12 @@ let timerIntervalId = null;
 /** @type {boolean} */
 let isBusy = false;
 
+/** @type {boolean} */
+let isCheckingDrm = false;
+
+/** @type {string} */
+let warningMessage = "";
+
 /**
  * Format elapsed milliseconds since `startedAt` as `MM:SS`.
  * @param {number} startedAt
@@ -39,7 +46,7 @@ function formatElapsed(startedAt) {
 }
 
 /**
- * Display or clear an inline error message in the popup.
+ * Display or clear an inline runtime error message in the popup.
  * @param {string} message
  */
 function setError(message) {
@@ -79,7 +86,7 @@ function refreshTimerDisplay() {
 }
 
 /**
- * Render the entire popup UI purely from `activeSessions` and active tab info.
+ * Render the entire popup UI purely from `activeSessions`, preflight warning state, and active tab info.
  */
 function render() {
   const totalActive = Object.keys(activeSessions).length;
@@ -95,6 +102,14 @@ function render() {
     tabTitleEl.textContent = "Unavailable tab";
   }
 
+  if (!isRecordingCurrent && warningMessage) {
+    warningEl.textContent = warningMessage;
+    warningEl.classList.add("visible");
+  } else {
+    warningEl.textContent = "";
+    warningEl.classList.remove("visible");
+  }
+
   if (isRecordingCurrent) {
     statusPillEl.classList.add("recording");
     statusTextEl.textContent = "Recording";
@@ -104,6 +119,7 @@ function render() {
     if (timerIntervalId === null) {
       timerIntervalId = window.setInterval(refreshTimerDisplay, 250);
     }
+    toggleBtnEl.disabled = isBusy || activeTabId === null;
   } else {
     statusPillEl.classList.remove("recording");
     statusTextEl.textContent = "Idle";
@@ -111,9 +127,9 @@ function render() {
     toggleBtnEl.textContent = "Start Recording";
     stopTimerLoop();
     timerEl.textContent = "00:00";
+    toggleBtnEl.disabled =
+      isBusy || isCheckingDrm || activeTabId === null || Boolean(warningMessage);
   }
-
-  toggleBtnEl.disabled = isBusy || activeTabId === null;
 
   if (totalActive === 0) {
     activeCountEl.textContent = "No active recordings";
@@ -125,11 +141,48 @@ function render() {
 }
 
 /**
+ * Query `CHECK_DRM` from `background.js` when the current tab is idle.
+ * @returns {Promise<void>}
+ */
+async function runIdleDrmPreflight() {
+  if (activeTabId === null || activeSessions[String(activeTabId)]) {
+    warningMessage = "";
+    render();
+    return;
+  }
+
+  isCheckingDrm = true;
+  render();
+
+  try {
+    const check = await chrome.runtime.sendMessage({
+      type: "CHECK_DRM",
+      tabId: activeTabId,
+    });
+
+    if (check?.drmDetected) {
+      warningMessage =
+        check.reason || "DRM-protected media detected on this tab. Recording is blocked.";
+    } else if (check?.restricted) {
+      warningMessage =
+        check.reason || "Browser internal pages and extension stores cannot be recorded.";
+    } else {
+      warningMessage = "";
+    }
+  } catch {
+    warningMessage = "";
+  } finally {
+    isCheckingDrm = false;
+    render();
+  }
+}
+
+/**
  * Toggle recording state for the currently active tab.
  * @returns {Promise<void>}
  */
 async function handleToggleClick() {
-  if (activeTabId === null || isBusy) {
+  if (activeTabId === null || isBusy || isCheckingDrm) {
     return;
   }
 
@@ -152,7 +205,12 @@ async function handleToggleClick() {
         });
 
     if (!response || !response.ok) {
-      setError(response?.error || "Unable to toggle recording for this tab.");
+      if (response?.drmDetected || response?.restricted) {
+        warningMessage =
+          response.error || "Recording is disabled on DRM-protected or restricted pages.";
+      } else {
+        setError(response?.error || "Unable to toggle recording for this tab.");
+      }
     } else if (response.fallback) {
       window.close();
     }
@@ -169,10 +227,21 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "session" || !changes.activeSessions) {
     return;
   }
+  const wasRecordingCurrent =
+    activeTabId !== null && Boolean(activeSessions[String(activeTabId)]);
+
   activeSessions = /** @type {ActiveSessionsMap} */ (
     changes.activeSessions.newValue ? { ...changes.activeSessions.newValue } : {}
   );
+
+  const isNowRecordingCurrent =
+    activeTabId !== null && Boolean(activeSessions[String(activeTabId)]);
+
   render();
+
+  if (wasRecordingCurrent && !isNowRecordingCurrent) {
+    void runIdleDrmPreflight();
+  }
 });
 
 toggleBtnEl.addEventListener("click", () => {
@@ -184,7 +253,7 @@ window.addEventListener("unload", () => {
 });
 
 /**
- * Initialize stateless popup state from the active tab and `chrome.storage.session`.
+ * Initialize stateless popup state from the active tab, `chrome.storage.session`, and `CHECK_DRM`.
  * @returns {Promise<void>}
  */
 async function init() {
@@ -214,10 +283,15 @@ async function init() {
     activeSessions = /** @type {ActiveSessionsMap} */ (
       stored.activeSessions ? { ...stored.activeSessions } : {}
     );
+
+    render();
+
+    if (activeTabId !== null && !activeSessions[String(activeTabId)]) {
+      await runIdleDrmPreflight();
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     setError(message);
-  } finally {
     render();
   }
 }
@@ -225,4 +299,3 @@ async function init() {
 void init();
 
 export {};
-

@@ -14,6 +14,9 @@
         --border: #d0d7de;
         --accent-red: #d93025;
         --accent-red-hover: #b3261e;
+        --warn-bg: rgba(180, 83, 9, 0.12);
+        --warn-border: #d97706;
+        --warn-text: #9a3412;
         --stop-bg: #1f2328;
         --stop-hover: #32383f;
       }
@@ -25,6 +28,9 @@
           --text: #e6edf3;
           --muted: #8b949e;
           --border: #30363d;
+          --warn-bg: rgba(245, 158, 11, 0.15);
+          --warn-border: #f59e0b;
+          --warn-text: #fbbf24;
           --stop-bg: #30363d;
           --stop-hover: #484f58;
         }
@@ -96,6 +102,23 @@
         50% {
           opacity: 0.35;
         }
+      }
+
+      .warning-banner {
+        display: none;
+        margin-bottom: 12px;
+        padding: 9px 11px;
+        border-radius: 8px;
+        font-size: 12px;
+        line-height: 1.4;
+        background: var(--warn-bg);
+        border: 1px solid var(--warn-border);
+        color: var(--warn-text);
+        word-break: break-word;
+      }
+
+      .warning-banner.visible {
+        display: block;
       }
 
       .card {
@@ -195,13 +218,15 @@
       </div>
     </div>
 
+    <div id="warning" class="warning-banner" role="alert"></div>
+
     <div class="card">
       <div class="tab-label">Active Tab</div>
       <div id="tab-title" class="tab-title">Loading tab...</div>
       <div id="timer" class="timer">00:00</div>
     </div>
 
-    <button id="toggle-btn" class="toggle-btn" type="button" disabled>
+    <button id="toggleBtn" class="toggle-btn" type="button" disabled>
       Start Recording
     </button>
 
