@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tab Stream Recorder — Display &amp; Tab Capture</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f8fa;
+        --surface: #ffffff;
+        --text: #1f2328;
+        --muted: #59636e;
+        --border: #d0d7de;
+        --accent-red: #d93025;
+        --accent-red-hover: #b3261e;
+        --stop-bg: #1f2328;
+        --stop-hover: #32383f;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0d1117;
+          --surface: #161b22;
+          --text: #e6edf3;
+          --muted: #8b949e;
+          --border: #30363d;
+          --stop-bg: #30363d;
+          --stop-hover: #484f58;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+
+      .panel {
+        width: 100%;
+        max-width: 460px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 24px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 16px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+
+      .badge.recording {
+        color: var(--accent-red);
+        border-color: var(--accent-red);
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+
+      .badge.recording .dot {
+        background: var(--accent-red);
+      }
+
+      .target-box {
+        padding: 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        margin-bottom: 16px;
+      }
+
+      .label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+
+      .target-title {
+        font-size: 14px;
+        font-weight: 500;
+        word-break: break-word;
+        margin-bottom: 12px;
+      }
+
+      .timer {
+        font-size: 38px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        text-align: center;
+        margin: 6px 0;
+      }
+
+      .actions {
+        display: flex;
+        gap: 10px;
+      }
+
+      button {
+        flex: 1;
+        padding: 12px 16px;
+        border: none;
+        border-radius: 8px;
+        font-size: 14px;
+        font-weight: 600;
+        color: #ffffff;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .primary-btn {
+        background: var(--accent-red);
+      }
+
+      .primary-btn:hover:not(:disabled) {
+        background: var(--accent-red-hover);
+      }
+
+      .stop-btn {
+        background: var(--stop-bg);
+        display: none;
+      }
+
+      .stop-btn:hover:not(:disabled) {
+        background: var(--stop-hover);
+      }
+
+      .stop-btn.visible {
+        display: block;
+      }
+
+      .primary-btn.hidden {
+        display: none;
+      }
+
+      .hint {
+        margin-top: 14px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--muted);
+      }
+
+      .error-box {
+        display: none;
+        margin-top: 12px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        font-size: 12px;
+        background: rgba(217, 48, 37, 0.12);
+        border: 1px solid var(--accent-red);
+        color: var(--accent-red);
+      }
+
+      .error-box.visible {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="panel">
+      <div class="header">
+        <h1>Tab Stream Recorder</h1>
+        <div id="status-badge" class="badge">
+          <span class="dot"></span>
+          <span id="status-label">Ready</span>
+        </div>
+      </div>
+
+      <div class="target-box">
+        <div class="label">Capture Target</div>
+        <div id="target-title" class="target-title">Selected Tab / Display</div>
+        <div id="timer" class="timer">00:00</div>
+      </div>
+
+      <div class="actions">
+        <button id="start-btn" class="primary-btn" type="button">
+          Select Tab &amp; Start Recording
+        </button>
+        <button id="stop-btn" class="stop-btn" type="button">
+          Stop &amp; Save Recording
+        </button>
+      </div>
+
+      <div id="hint-text" class="hint">
+        Choose the tab or window you wish to record when prompted. Keep this tab open until your
+        recording finishes downloading.
+      </div>
+      <div id="error-box" class="error-box" role="alert"></div>
+    </main>
+
+    <script type="module" src="./recorder-page.js"></script>
+  </body>
+</html>

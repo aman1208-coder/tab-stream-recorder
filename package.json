@@ -1,0 +1,29 @@
+{
+  "name": "tab-stream-recorder",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit -p jsconfig.json",
+    "validate:ext": "web-ext lint --source-dir . --ignore-files node_modules package.json package-lock.json jsconfig.json eslint.config.mjs docs",
+    "build:zip": "web-ext build --source-dir . --overwrite-dest --ignore-files node_modules package.json package-lock.json jsconfig.json eslint.config.mjs docs",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "pngjs": "^7.0.0",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2",
+    "web-ext": "^10.9.0"
+  }
+}
